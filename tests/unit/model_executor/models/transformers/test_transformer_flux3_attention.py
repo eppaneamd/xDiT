@@ -123,3 +123,49 @@ def test_the_sdma_path_exchanges_over_the_ulysses_group_of_the_sp_group(monkeypa
 
     assert groups == [group]
     assert output.shape == (1, 3, 8)
+
+
+@pytest.mark.parametrize(("compiled", "overlap_qkv"), [(True, True), (True, False), (False, True)])
+def test_the_runner_has_each_blocks_qkv_linears_quantize_in_the_graph_where_compiled_and_grouped(
+    monkeypatch, compiled, overlap_qkv
+):
+    """Under --use_torch_compile and --ulysses_sdma_overlap_qkv the runner has Q, K and V of every
+    block quantize their input, the block's modulated LayerNorm output, in the compiled graph. The
+    gate-up projection takes it too and keeps AITER's quantization
+    (_Flux3Model._quantize_fp8_inputs_in_graph)."""
+    from xfuser.model_executor.layers import fp8_per_token_linear
+    from xfuser.model_executor.models.runner_models import flux3 as flux3_runner
+
+    runtime = SimpleNamespace(get_cross_attention_backend=lambda: None, increment_step_counter=lambda: None)
+    monkeypatch.setattr(transformer_flux3, "get_runtime_state", lambda: runtime)
+    monkeypatch.setattr(transformer_flux3, "get_sequence_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(transformer_flux3, "get_sequence_parallel_rank", lambda: 0)
+    monkeypatch.setattr(transformer_flux3, "USP", lambda query, key, value, **kwargs: query)
+    monkeypatch.setattr(transformer_flux3, "gather_and_unpad", lambda x, pad, dim: x)
+    wrapper = transformer_flux3.xFuserFlux3Transformer2DWrapper(**TINY).eval()
+    inputs = {}
+    for name, module in wrapper.named_modules():
+        if isinstance(module, nn.Linear):
+            module.register_forward_pre_hook(lambda m, args, name=name: inputs.setdefault(name, args[0]))
+    with torch.no_grad():
+        wrapper(**_inputs())
+    opted = []
+    monkeypatch.setattr(fp8_per_token_linear, "quantize_inputs_in_graph", lambda linears: opted.extend(linears) or 0)
+    monkeypatch.setattr(flux3_runner.xFuserModel, "_post_load_and_state_initialization", lambda self, input_args: None)
+    monkeypatch.setattr(flux3_runner.usp_sdma, "overlap_qkv", lambda: overlap_qkv)
+    runner = object.__new__(flux3_runner.xFuserFlux3KleinBaseModel)
+    runner.config = SimpleNamespace(use_torch_compile=compiled)
+    runner.pipe = SimpleNamespace(transformer=wrapper)
+
+    runner._post_load_and_state_initialization({})
+
+    chosen = {id(m) for m in opted}
+    names = {id(m): name for name, m in wrapper.named_modules()}
+    blocks = [*wrapper.txt_mode_blocks, *wrapper.mode_blocks["image"], *wrapper.single_transformer_blocks]
+    opted_in = compiled and overlap_qkv
+    assert len(chosen) == opted_in * 3 * (len(blocks) + len(wrapper.mode_blocks["image_cond"]))
+    for block in blocks if opted_in else ():
+        taken = [inputs[names[id(m)]] for m in block.modules() if id(m) in chosen]
+        assert len(taken) == 3 and all(torch.equal(x, taken[0]) for x in taken)
+        assert id(block.ff.linear_in) not in chosen
+        assert torch.equal(inputs[names[id(block.ff.linear_in)]], taken[0])

@@ -394,6 +394,104 @@ def test_fp8_q_k_v_groups_take_their_rows_and_scales_in_the_plain_layout(monkeyp
 
 
 @pytest.mark.parametrize(
+    ("in_graph", "groups", "later_group", "quantizations"),
+    [
+        # The input is quantized once in the graph for every group; a later group's GEMM alone
+        # waits for the previous send.
+        (True, 2, "fp8_per_token_gemm_prequantized", 1),
+        (True, 3, "fp8_per_token_gemm_prequantized", 1),
+        # The op that runs a later group's whole projection after the send, quantization included.
+        (False, 2, "sdma_ulysses_after", 0),
+    ],
+)
+@torch.no_grad()
+def test_compiled_fp8_groups_wait_for_the_previous_send(
+    monkeypatch, rocm, in_graph, groups, later_group, quantizations
+):
+    """Under torch.compile each later head group's FP8 projection runs after the previous group's
+    send. Where the Q/K/V linears quantize their input in the graph, it is quantized once for all
+    groups, whatever their number; run eagerly, each group keeps AITER's quantization."""
+    from xfuser.core.distributed import runtime_state
+    from xfuser.core.distributed.sdma import ulysses
+    from xfuser.model_executor.layers import fp8_per_token_linear as per_token
+
+    _ulysses_a2a(monkeypatch, "sdma", groups, overlap_qkv=True)
+    config = runtime_state._RUNTIME.runtime_config
+    config.use_sparseattn_head_balance = False
+    runtime = SimpleNamespace(runtime_config=config, fp8_comms=None, attention_backend=AttentionBackendType.SDPA)
+    monkeypatch.setattr(runtime_state, "_RUNTIME", runtime)
+    monkeypatch.setattr(usp_sdma, "get_ring_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(usp_sdma.dist, "get_world_size", lambda group: 8)
+    # The transport and AITER, on the CPU: the begin and send ops stay in the graph.
+    monkeypatch.setattr(usp_sdma, "_group", lambda name: None)
+    monkeypatch.setattr(ulysses, "begin", lambda *args, **kwargs: None)
+    monkeypatch.setattr(ulysses, "send", lambda *args, **kwargs: None)
+    ops = torch.ops.xfuser
+    monkeypatch.setattr(
+        usp_sdma, "_call_ops", lambda: (ops.sdma_ulysses_begin, ops.sdma_ulysses_send, usp_sdma._finish_fake)
+    )
+
+    aiter_quantizations = []
+
+    def quantize(x, quant_dtype):
+        aiter_quantizations.append(x.shape)
+        scale = x.float().abs().amax(dim=-1, keepdim=True) / torch.finfo(quant_dtype).max
+        return (x.float() / scale).to(quant_dtype), scale
+
+    def hipb_mm(a, b, *, solution_index, out_dtype, scaleA, scaleB):
+        return ((a.float() * scaleA) @ (b.float() * scaleB)).to(out_dtype)
+
+    monkeypatch.setattr(per_token, "_quantize_rows", lambda: quantize)
+    monkeypatch.setattr(per_token, "_hipblaslt", lambda: SimpleNamespace(hipb_mm=hipb_mm))
+    monkeypatch.setattr(per_token, "_reciprocal", torch.reciprocal)
+
+    torch.manual_seed(0)
+    attn = torch.nn.Module()
+    # One head of dimension 2 per group on each of the 8 ranks.
+    attn.heads = 8 * groups
+    width = 2 * attn.heads
+    attn.to_q, attn.to_k, attn.to_v = (
+        _fp8_linear(32, width, torch.randn(width, 32), torch.rand(width) + 0.5) for _ in range(3)
+    )
+    for linear in (attn.to_q, attn.to_k, attn.to_v):
+        linear.quantize_input_in_graph = in_graph
+    assert usp_sdma._prepare_grouped_qkv(attn, 8)
+    group, graphs = SimpleNamespace(group_name="ulysses"), []
+
+    def backend(gm, example_inputs):
+        graphs.append(gm)
+        return gm.forward
+
+    def grouped(x):
+        return usp_sdma.grouped_qkv_attention(
+            attn, x, lambda q, k, v: (q, k, v), backend=AttentionBackendType.SDPA, attention_kwargs={}, group=group
+        )
+
+    x = torch.randn(1, 24, 32).to(torch.bfloat16)
+    torch._dynamo.reset()
+    try:
+        assert torch.compile(grouped, backend=backend, fullgraph=True)(x) is not None
+    finally:
+        torch._dynamo.reset()
+    (gm,) = graphs
+    nodes = [n for n in gm.graph.nodes if n.op == "call_function" and str(n.target).startswith("xfuser.")]
+    names = [str(n.target).split(".")[1] for n in nodes]
+    first_gemm = "fp8_per_token_gemm_prequantized" if in_graph else "fp8_per_token_gemm"
+    later = [later_group, "sdma_ulysses_send"] * (groups - 1)
+    assert names == [first_gemm, "sdma_ulysses_begin", "sdma_ulysses_send", *later]
+    # Each send's token is an input of the next group's projection, which therefore runs after it.
+    for send in range(2, len(nodes) - 1, 2):
+        assert nodes[send] in nodes[send + 1].all_input_nodes
+    # The traced quantization's row maximum, once in the graph or not at all.
+    assert sum(n.target in ("amax", torch.amax) for n in gm.graph.nodes) == quantizations
+
+    # Eagerly, each group quantizes its input with AITER, as without the change.
+    aiter_quantizations.clear()
+    assert grouped(x) is not None
+    assert len(aiter_quantizations) == groups
+
+
+@pytest.mark.parametrize(
     ("mode", "transport", "world", "expected"),
     [
         ("reduce-overhead", "sdma", 8, "default"),

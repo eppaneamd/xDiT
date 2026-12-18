@@ -146,6 +146,29 @@ def _counted_begins():
 
 
 @contextlib.contextmanager
+def _counted_fp8_quantizations():
+    """Count the inputs AITER's per-token FP8 quantization takes in the per-token FP8 linears."""
+    from xfuser.model_executor.layers import fp8_per_token_linear
+
+    original, calls = fp8_per_token_linear._quantize_rows, []
+
+    def counted():
+        quantize = original()
+
+        def quantize_rows(x, **kwargs):
+            calls.append(1)
+            return quantize(x, **kwargs)
+
+        return quantize_rows
+
+    fp8_per_token_linear._quantize_rows = counted
+    try:
+        yield calls
+    finally:
+        fp8_per_token_linear._quantize_rows = original
+
+
+@contextlib.contextmanager
 def _fp8_comms(attn, scale):
     """FP8 communication with the AITER FP8 backend and synced scales, as after calibration (a
     fixed --fp8_comms_scale): `attn` is the one eligible layer, `owner` stands for the transformer."""
@@ -992,6 +1015,11 @@ def _grouped_qkv_worker(rank, world_size, init_method, kernel_issue, fused, quan
                 layer = linear_type(linear.in_features, linear.out_features, device=device)
                 layer.load_and_quantize_weights(linear.weight.detach(), linear.bias.detach())
                 setattr(attn, name, layer)
+            if quantized == "fp8":
+                from xfuser.model_executor.layers.fp8_per_token_linear import quantize_inputs_in_graph
+
+                # As FLUX.3's runner opts in its Q/K/V linears.
+                assert quantize_inputs_in_graph([attn.to_q, attn.to_k, attn.to_v]) == 3
         generator = torch.Generator(device=device).manual_seed(rank)
         for groups, transposed in ((2, False), (3, False)) + (() if quantized else ((2, True),)):
             if transposed:
@@ -1009,8 +1037,12 @@ def _grouped_qkv_worker(rank, world_size, init_method, kernel_issue, fused, quan
                     for call in range(3):
                         x = torch.randn(1, 192, 256, generator=generator, device=device, dtype=torch.bfloat16)
                         rotary = _rotary(generator, device, 192) if fused else None
-                        actual = fn(attn, x, rotary)
+                        with _counted_fp8_quantizations() as quantizations:
+                            actual = fn(attn, x, rotary)
                         assert actual is not None, "the grouped path declined the call"
+                        if quantized == "fp8":
+                            # Compiled, the groups' input is quantized in the graph, not by AITER.
+                            assert len(quantizations) == (0 if compiled else len(attn._xfuser_sdma_qkv_layout[1]))
                         _configure("default", 1)
                         expected = plain(attn, x, rotary)
                         _configure("sdma", groups, overlap_qkv=True)

@@ -1,3 +1,5 @@
+import re
+
 import pytest
 import torch
 
@@ -111,3 +113,72 @@ def test_grouped_q_k_v_projection_is_the_separate_projections_columns(per_token_
         # The grouped GEMM is wider, so hipBLASLt may pick another kernel: bf16 rounding differences.
         # rtol 1.6e-2 allows two to four bf16 steps.
         torch.testing.assert_close(actual, separate[..., taken], rtol=1.6e-2, atol=1e-5)
+
+
+def _fp8_dtype():
+    from xfuser.core.utils.aiter_imports import require_aiter
+
+    return require_aiter().dtypes.fp8
+
+
+def _rows(generator):
+    """FLUX.3-like Q/K/V inputs, 3,072 wide: 4,116 Gaussian rows (a joint block's on one of four
+    Ulysses ranks at 2048x2048) with 1 % of the channels 20x larger, 80 heavy-tailed rows (Student's
+    t with 3 degrees of freedom; a prompt's 80 tokens) and a zero row."""
+    gaussian = torch.randn(4116, 3072, device="cuda", generator=generator)
+    gaussian[:, torch.randperm(3072, device="cuda", generator=generator)[:30]] *= 20
+    normal = torch.randn(80, 3072, device="cuda", generator=generator)
+    chi2 = torch.randn(80, 3072, 3, device="cuda", generator=generator).pow(2).sum(-1)
+    rows = [gaussian, normal * (3 / chi2).sqrt(), torch.zeros(1, 3072, device="cuda")]
+    return torch.cat([r.to(torch.bfloat16) for r in rows])
+
+
+@torch.no_grad()
+def test_traced_quantization_is_aiters_bit_for_bit(per_token_fp8):
+    """Compiled, the traced quantization gives AITER's codes and scales byte for byte on FLUX.3-like
+    Q/K/V inputs."""
+    from xfuser.model_executor.layers import fp8_per_token_linear as per_token
+
+    fp8 = _fp8_dtype()
+    assert per_token.traced_quantization_reason(fp8, torch.device("cuda")) is None
+    x = _rows(torch.Generator(device="cuda").manual_seed(11))
+
+    codes, scales = torch.compile(per_token.quantize_traced, fullgraph=True, dynamic=False)(x, fp8)
+    torch._dynamo.reset()
+    expected_codes, expected_scales = per_token._quantize_rows()(x, quant_dtype=fp8)
+
+    assert torch.equal(codes.view(torch.uint8), expected_codes.view(torch.uint8))
+    assert torch.equal(scales.view(torch.int32), expected_scales.view(torch.int32).reshape(scales.shape))
+
+
+@torch.no_grad()
+def test_traced_quantization_reads_a_fused_producer_as_its_stored_bf16(per_token_fp8):
+    """Fused into the LayerNorm-modulate kernel, the quantization takes the bf16 value that kernel
+    stores, not its float32 result: AITER's quantization of the stored tensor. The kernel returns
+    both, so they come from one computation of the LayerNorm."""
+    from torch._inductor.utils import run_and_get_code
+
+    from xfuser.model_executor.layers import fp8_per_token_linear as per_token
+
+    fp8 = _fp8_dtype()
+    assert per_token.traced_quantization_reason(fp8, torch.device("cuda")) is None
+    generator = torch.Generator(device="cuda").manual_seed(3)
+    hidden = torch.randn(4096, 3072, device="cuda", generator=generator, dtype=torch.bfloat16)
+    shift, scale = (torch.randn(1, 3072, device="cuda", generator=generator, dtype=torch.bfloat16) for _ in range(2))
+
+    def modulated_and_quantized(hidden):
+        # FLUX.3's per-mode block input: LayerNorm without affine, then (1 + scale) x + shift.
+        modulated = (1 + scale) * torch.nn.functional.layer_norm(hidden, (3072,), eps=1e-6) + shift
+        return modulated, *per_token.quantize_traced(modulated, fp8)
+
+    compiled = torch.compile(modulated_and_quantized, fullgraph=True, dynamic=False)
+    (modulated, codes, scales), sources = run_and_get_code(compiled, hidden)
+    torch._dynamo.reset()
+    expected_codes, expected_scales = per_token._quantize_rows()(modulated, quant_dtype=fp8)
+
+    # One kernel computes the LayerNorm and the quantization's row maximum.
+    kernels = {name for source in sources for name in re.findall(r"\btriton_\w+", source)}
+    assert any("native_layer_norm" in name and "amax" in name for name in kernels), sorted(kernels)
+
+    assert torch.equal(codes.view(torch.uint8), expected_codes.view(torch.uint8))
+    assert torch.equal(scales.view(torch.int32), expected_scales.view(torch.int32).reshape(scales.shape))

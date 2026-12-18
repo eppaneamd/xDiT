@@ -67,6 +67,7 @@ from xfuser.core.utils.runner_utils import log
 from xfuser.model_executor.layers.fp8_per_token_linear import (
     fp8_per_token_linear,
     gather_rows,
+    quantize_traced,
     xFuserFP8PerTokenLinear,
 )
 from xfuser.model_executor.layers.plain_linear import plain_linear
@@ -892,19 +893,36 @@ def _prepare_grouped_qkv(attn: torch.nn.Module, world: int) -> bool:
     return True
 
 
-def _group_projection(attn, x, g):
-    """Head group `g`'s Q/K/V projection of `x`, from the rows `_prepare_grouped_qkv` copied."""
+def _group_projection(attn, x, g, quantized=None, after=None):
+    """Head group `g`'s Q/K/V projection of `x`, from the rows `_prepare_grouped_qkv` copied.
+    `quantized`, `after`: `x` quantized once for all groups (`_traced_fp8_input`), and the previous
+    group's send token, an input of the GEMM so that the graph issues it after that send."""
     weight, bias = getattr(attn, f"{_GROUPED}_w{g}"), getattr(attn, f"{_GROUPED}_b{g}")
     if attn._xfuser_sdma_qkv_format is None:
         return torch.nn.functional.linear(x, weight.t() if attn._xfuser_sdma_qkv_transposed else weight, bias)
     scale = getattr(attn, f"{_GROUPED}_s{g}")
     if attn._xfuser_sdma_qkv_format == "fp8":
-        return fp8_per_token_linear(x, weight, scale, bias)
+        return fp8_per_token_linear(x, weight, scale, bias, quantized=quantized, after=after)
     world, sizes, head_dim = attn._xfuser_sdma_qkv_layout
     out_features = 3 * world * sizes[g][0] * head_dim
     qkv = torch.ops.xfuser.mxfp6_gemm(x.reshape(-1, x.shape[-1]), weight, scale, out_features, x.shape[-1])
     qkv = qkv.reshape(*x.shape[:-1], out_features)
     return qkv if bias is None else qkv + bias
+
+
+def _traced_fp8_input(attn, x):
+    """`x`'s FP8 codes and scales for every head group's per-token FP8 GEMM, quantized in the graph
+    torch.compile traces where `fp8_per_token_linear.quantize_inputs_in_graph` chose the Q/K/V
+    linears; else None. One quantization for all groups: each one Inductor fuses into a LayerNorm
+    producing `x` adds a reduction to it, which can change its summation order (fp8_per_token_linear's
+    module docstring)."""
+    if attn._xfuser_sdma_qkv_format != "fp8":
+        return None
+    if not all(m.quantize_input_in_graph for m in (attn.to_q, attn.to_k, attn.to_v)):
+        return None
+    if not torch.compiler.is_compiling():  # eagerly, each traced op would be a pass over x
+        return None
+    return quantize_traced(x, getattr(attn, f"{_GROUPED}_w0").dtype)
 
 
 def grouped_qkv_attention(
@@ -947,9 +965,12 @@ def grouped_qkv_attention(
         return None
     spec = ulysses.encode(world, batch, head_dim, [rows] * 3, [per_rank] * 3, [(0, 0)] * 3, groups)
 
+    quantized = _traced_fp8_input(attn, hidden_states)
+
     def produce(token, g):
-        if token is None:
-            qkv = _group_projection(attn, hidden_states, g)
+        if token is None or quantized is not None:
+            # Quantized in the graph, a group's GEMM alone is issued after the previous group's send.
+            qkv = _group_projection(attn, hidden_states, g, quantized, after=token)
         else:
             anchor = getattr(attn, f"{_GROUPED}_w{g}")
             out_features = 3 * world * sizes[g][0] * head_dim
