@@ -294,9 +294,10 @@ def staged(stages, spec, *, group: dist.ProcessGroup, beside=None, **finish_kwar
     run after that send (`after`). The call is opened on the first stage's tensor:
     under torch.compile it is armed once that exists, after the previous call.
 
-    `beside(token)`, if given, issues work that does not need the exchange, with the last send's
-    `token`: it returns (module, x) for a module `order` registered, which finish runs on `x`
-    before its waits (`finish`'s `project`). The call then returns (finish's output, module(x))."""
+    `beside(token)`, if given, issues work that does not need the exchange after the last send
+    (`token`), so that it runs while the inputs land. It returns (module, x) for a module `order`
+    registered, which finish runs on `x` once it has sent the outputs, so that it runs while the
+    peers' outputs land (`finish`'s `project`). The call then returns (finish's output, module(x))."""
     begin_op, send, _ = _call_ops()
     token, packed = None, []
     for g, tensors, produce in stages:
@@ -331,7 +332,8 @@ def finish(
     """Attend and exchange back; returns USP's [b, H, s, d] (a transposed view of [b, s, H, d]).
     `scales`: an FP8 call's Q, K, V and output scales (`packed` is then FP8); the output is
     dequantized to `dtype`. `project`: (module, x) for a module `order` registered, which the call
-    runs on `x` before it waits for the exchange; it then returns (its output, module(x))."""
+    runs on `x` after it sends its last output and before it waits for the peers' outputs; it then
+    returns (its output, module(x))."""
     kwargs = attention_kwargs or {}
     module, x = project if project is not None else (None, None)
     out, *projected = _call_ops()[2](
@@ -636,9 +638,10 @@ def _sdma_ulysses_finish(
         wire_scales,
     )
     local: Sequence[Optional[torch.Tensor]] = [None, joint_key, joint_value] + [None] * (exchange.tensors - 3)
-    # Issued after the call's last send and before the waits for its inputs, it runs while they land.
-    projected = [] if project_input is None else [_project(project_input, project_anchor)]
-    return [ulysses.finish(_group(group_name), attend, local), *projected]
+    projected = []
+    project = None if project_input is None else lambda: projected.append(_project(project_input, project_anchor))
+    out = ulysses.finish(_group(group_name), attend, local, project)
+    return [out, *projected]
 
 
 # --- SDMA attention processors -----------------------------------------------------------------

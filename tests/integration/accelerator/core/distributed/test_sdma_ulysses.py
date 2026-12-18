@@ -1327,6 +1327,7 @@ def _flux3_feed_forward_worker(rank, world_size, init_method, kernel_issue):
     from diffusers.models.transformers.transformer_flux3 import Flux3Transformer2DModel
 
     from xfuser.core.distributed import get_runtime_state
+    from xfuser.core.distributed.sdma.ulysses import MAX_HEAD_GROUPS
     from xfuser.model_executor.layers import usp_sdma
 
     with (
@@ -1367,12 +1368,16 @@ def _flux3_feed_forward_worker(rank, world_size, init_method, kernel_issue):
             block.ff.linear_out.register_forward_hook(lambda *args: None if log is None else log.append(("down",)))
 
         def check_order(events, call):
-            # Per such attention: the gate-up GEMM after the call's last send, the down GEMM before
-            # the waits for the inputs.
-            downs = [i for i, e in enumerate(events) if e == ("down",)]
-            assert len(downs) == 2, f"{call}: {events}"
-            for i in downs:
-                assert events[i - 2 : i + 2] == [("send",), ("gate-up",), ("down",), ("wait", 0)], f"{call}: {events}"
+            # Per such attention: the gate-up GEMM after the call's last send and before the waits
+            # for the inputs; the down GEMM after the last output send and before the waits for
+            # the peers' outputs.
+            for kind, around in (
+                ("gate-up", [("send",), ("gate-up",), ("wait", 0)]),
+                ("down", [("send", "last"), ("down",), ("wait", MAX_HEAD_GROUPS)]),
+            ):
+                found = [i for i, e in enumerate(events) if e == (kind,)]
+                assert len(found) == 2, f"{call}: {events}"
+                assert all(events[i - 1 : i + 2] == around for i in found), f"{call}: {events}"
 
         def run(inputs, graphs=False):
             nonlocal log

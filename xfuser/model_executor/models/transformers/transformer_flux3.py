@@ -136,9 +136,10 @@ class xFuserFlux3SdmaAttnProcessor(xFuserFlux3AttnProcessor):
     cover take the base path.
 
     The block's feed-forward reads the attention's input, so a block that `prepare` set up
-    (`_feed_forward_beside_attention`) issues it after the last send: the gate-up GEMM and the
-    SwiGLU before finish, the down GEMM inside finish before its waits
-    (`attention_and_feed_forward`).
+    (`_feed_forward_beside_attention`) issues it during the exchange
+    (`attention_and_feed_forward`): the gate-up GEMM and the SwiGLU after the last send, before
+    finish waits for the inputs; the down GEMM inside finish, after the last output is sent and
+    before the waits for the peers' outputs.
     """
 
     sdma_grouped_qkv = True
