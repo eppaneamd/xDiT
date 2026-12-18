@@ -12,9 +12,35 @@ With tiling disabled and a supported VAE, **`--use_parallel_vae` enables row
 sharding**. Supported decoder layers process local rows. Convolutions exchange
 boundary rows. GroupNorm shares statistics where required.
 
-Some work remains replicated. The 2D adapter starts sharding after the input
-convolution and mid-block. Row sharding aims to reduce activation memory while
-matching unsharded decoding within numerical tolerance.
+Row sharding aims to reduce activation memory while matching unsharded decoding
+within numerical tolerance. Some work remains replicated. The 2D adapter starts
+sharding after the input convolution and mid-block.
+
+By default, the 2D adapter's ranks split the mid-block attention when every rank
+of the VAE group runs on a gfx950 GPU (MI350X, MI355X) and the VAE is in bf16.
+Each rank computes the attention for its own band of query rows, and the ranks
+all-gather the bands.
+
+On MI350X with PyTorch 2.14 and HIP 7.18, the split was compared in bf16 with
+the unsplit attention at two scopes:
+
+- The attention output is the same to the bit for groups of 2 to 8 ranks at five
+  square sizes (512x512, 1024x1024, 1040x1040, 2048x2048 and 4096x4096), and at
+  a batch of two at 1024x1024 and 1040x1040. It was emulated on one GPU, with
+  FLUX.3's VAE mid-block attention shape (one head of 512 dimensions) and random
+  weights.
+- The decoded image is the same to the bit on 2 and 8 GPUs at 1024x1024,
+  1040x1040 and 2048x2048, with FLUX.3's VAE architecture and random weights.
+
+Other sizes and aspect ratios, batches, rank counts and head shapes, and other
+VAEs that DistVAE's 2D adapter decodes, were not measured, nor were MI355X and
+other PyTorch and HIP versions. On gfx950 in bf16, the split runs at all of them
+by default, wherever the latent image has at least as many positions as there
+are ranks.
+
+On another gfx950 setup, the accelerator test
+`test_vae_mid_attention_split_bitwise.py` repeats both comparisons. To check
+another arch, add it to `_ARCHS_SPLITTING_MID_BLOCK_ATTENTION` and run this test.
 
 ```bash
 xdit --model FLUX.1-dev \

@@ -95,6 +95,20 @@ _ARCHS_PADDING_ATTENTION_HEADS = ("gfx942", "gfx950")
 _SLOW_HEAD_DIM = 384
 _PADDED_HEAD_DIM = 512
 
+# The archs where splitting the parallel VAE's mid-block attention by query rows gave the stock processor's output to
+# the bit, in bf16. Measured only on MI350X, with torch 2.14 and HIP 7.18, for one head of 512 dimensions
+# (test_vae_mid_attention_split_bitwise.py):
+# - the attention output, emulated on one GPU with random weights, for groups of 2 to 8 ranks at 512x512, 1024x1024,
+#   1040x1040, 2048x2048 and 4096x4096, and at a batch of two at 1024x1024 and 1040x1040;
+# - the whole decode of FLUX.3's VAE architecture with random weights, on 2 and 8 GPUs at 1024x1024, 1040x1040 and
+#   2048x2048.
+# With FLUX.3's VAE weights on 8 GPUs, the decode matched at 2048x2048 in two runs and at 1024x1024 in one of two; in
+# the other, every 1024x1024 decode returned different bytes, with and without the split, for a reason not found.
+# The split also runs at other sizes, aspect ratios, batches, rank counts and head shapes, on other VAEs that DistVAE's
+# 2D adapter decodes, on MI355X, and with other torch and HIP versions, wherever the latent image has at least as many
+# positions as there are ranks. None of those was measured.
+_ARCHS_SPLITTING_MID_BLOCK_ATTENTION = ("gfx950",)
+
 
 def single_head_attention_blocks() -> Tuple[type, ...]:
     """diffusers' VAE attention blocks with the layout `_padded_head_forward` reproduces."""
@@ -338,9 +352,30 @@ class VAEManager:
             else:
                 adapter = vae_parallel.parallelize_decoder(vae, vae_group)
                 log(f"Parallel VAE decoder enabled on {type(vae).__name__} via {adapter}.")
+                if adapter == vae_parallel.TWO_D:
+                    self._split_mid_block_attention(vae, coordinator.cpu_group)
             if self.capabilities.use_parallel_vae_encoder:
                 adapter = vae_parallel.parallelize_encoder(vae, vae_group)
                 log(f"Parallel VAE encoder enabled on {type(vae).__name__} via {adapter}.")
+
+    @staticmethod
+    def _split_mid_block_attention(vae, cpu_group) -> None:
+        """Split by query rows the mid-block attention that DistVAE's 2D adapter runs whole on every rank.
+
+        It splits in bf16 on the archs in `_ARCHS_SPLITTING_MID_BLOCK_ATTENTION`, whose comment names what was measured.
+        Every rank of the VAE group calls this, over the group's `cpu_group`. A group can mix archs (`device_arch`),
+        so the ranks split only if all of them can: a rank alone in the split's all-gather would wait there forever.
+        """
+        exact = device_arch().split(":")[0] in _ARCHS_SPLITTING_MID_BLOCK_ATTENTION and vae.dtype == torch.bfloat16
+        every_rank = torch.tensor([int(exact)])
+        torch.distributed.all_reduce(every_rank, op=torch.distributed.ReduceOp.MIN, group=cpu_group)
+        if not every_rank.item():
+            return
+        from xfuser.model_executor.layers.vae_mid_attention_split import split_mid_block_attention
+
+        if split_mid_block_attention(vae.decoder):
+            ranks = vae.decoder.parallel_context.world_size
+            log(f"{type(vae).__name__}: mid-block attention split by query rows over {ranks} ranks.")
 
     def convert_to_channels_last(self, vaes) -> None:
         """Convert every supplied decoding VAE to channels-last exactly once."""
