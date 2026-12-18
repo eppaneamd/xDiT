@@ -319,6 +319,35 @@ def test_q_k_first_modules_are_reported_with_their_one_head_group(monkeypatch, r
     torch.testing.assert_close(usp_sdma.after(torch.empty(0), v, x), v(x), rtol=0, atol=0)
 
 
+class _Block(torch.nn.Module):
+    def __init__(self, processor):
+        super().__init__()
+        self.attn = torch.nn.Module()
+        self.attn.processor, self.attn.qk_first = processor, False
+
+
+@pytest.mark.parametrize(("overlap_qkv", "world"), [(True, 8), (False, 8), (True, 1)])
+def test_prepare_sets_up_the_blocks_a_model_registers(monkeypatch, registered, overlap_qkv, world):
+    """Each block of a registered class, after its attention: the setup sees the SDMA processor."""
+    _ulysses_a2a(monkeypatch, "sdma", 2, overlap_qkv=overlap_qkv, world=world)
+    monkeypatch.setattr(usp_sdma, "_BLOCKS", {})
+    monkeypatch.setattr(usp_sdma, "_prepare_grouped_qkv", lambda attn, world: True)
+    logged, seen = [], []
+    monkeypatch.setattr(usp_sdma, "log", lambda message, **kwargs: logged.append(message))
+    usp_sdma.sdma_block(_Block)(lambda block: seen.append(type(block.attn.processor)) or len(seen) == 1)
+    transformer = torch.nn.Module()
+    transformer.blocks = torch.nn.ModuleList([_Block(_Processor("a")), _Block(_Processor("b"))])
+    # Another class, even a subclass, is not the registered one.
+    transformer.other = type("Other", (_Block,), {})(_Processor("c"))
+    usp_sdma.prepare(SimpleNamespace(transformer=transformer), ["transformer"], cpu_offload=False)
+    if overlap_qkv and world > 1:
+        assert seen == [_SdmaProcessor, _SdmaProcessor]
+        # The second setup declined its block.
+        assert any("transformer: 1 blocks issue the work beside their attention" in m for m in logged), logged
+    else:
+        assert seen == []
+
+
 def test_q_k_first_v_projection_is_found_with_a_tensor_subclass_weight(monkeypatch, registered):
     """A quantizer may swap V's weight for a tensor subclass (torchao's Float8Tensor) that unwraps
     itself on its way into an op; the op finds the projection all the same."""
