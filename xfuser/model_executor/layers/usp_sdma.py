@@ -64,6 +64,12 @@ from xfuser.core.distributed import (
 import xfuser.core.distributed.fp8_comms as fp8
 from xfuser.core.distributed.sdma import ulysses
 from xfuser.core.utils.runner_utils import log
+from xfuser.model_executor.layers.fp8_per_token_linear import (
+    fp8_per_token_linear,
+    gather_rows,
+    quantize_traced,
+    xFuserFP8PerTokenLinear,
+)
 from xfuser.model_executor.layers.plain_linear import plain_linear
 from xfuser.model_executor.layers.transposed_linear import TransposedLinear
 from xfuser.logger import init_logger, warn_once
@@ -740,22 +746,33 @@ def _qkv_parts(attn):
     return [(w, m.bias) for (w, _), m in zip(found, linears)], found[0][1]
 
 
-def _mxfp6_qkv(attn):
-    """Q, K and V as quantized MXFP6 linears of one shape, or None."""
-    from xfuser.model_executor.layers.mxfp6_linear import xFuserMXFP6Linear
-
+def _quantized_qkv(attn, linear_type, weight_name):
+    """Q, K and V as quantized `linear_type` linears of one shape, whose quantized weight
+    `weight_name` is whole on this rank, or None."""
     linears = [getattr(attn, name, None) for name in ("to_q", "to_k", "to_v")]
     if not all(
-        type(m) is xFuserMXFP6Linear
-        and hasattr(m, "weight_packed")
+        type(m) is linear_type
+        and hasattr(m, weight_name)
         # Sharded (FSDP) weights are DTensors with placements, as in plain_linear.
-        and not hasattr(m.weight_packed, "placements")
+        and not hasattr(getattr(m, weight_name), "placements")
         for m in linears
     ):
         return None
     if len({(m.in_features, m.out_features, m.bias is None) for m in linears}) != 1:
         return None
     return linears
+
+
+def _mxfp6_qkv(attn):
+    """Q, K and V as quantized MXFP6 linears of one shape, or None."""
+    from xfuser.model_executor.layers.mxfp6_linear import xFuserMXFP6Linear
+
+    return _quantized_qkv(attn, xFuserMXFP6Linear, "weight_packed")
+
+
+def _fp8_qkv(attn):
+    """Q, K and V as AITER per-token FP8 linears of one shape, or None."""
+    return _quantized_qkv(attn, xFuserFP8PerTokenLinear, "weight_fp8")
 
 
 # --- Q/K sent before V is projected ------------------------------------------------------------
@@ -811,15 +828,21 @@ def qk_first_attention(
 
 
 def _prepare_grouped_qkv(attn: torch.nn.Module, world: int) -> bool:
-    """Copy the attention module's Q/K/V weight rows (packed ones for MXFP6 linears) per head
-    group, for `world` Ulysses ranks and the configured head groups; False if its projections
-    cannot be split."""
+    """Copy the attention module's Q/K/V weight rows (packed ones for MXFP6 linears, FP8 ones with
+    their scales for per-token FP8 linears) per head group, for `world` Ulysses ranks and the
+    configured head groups; False if its projections cannot be split."""
     found = _qkv_parts(attn)
     mxfp6 = None if found is not None else _mxfp6_qkv(attn)
+    fp8 = None if found is not None or mxfp6 is not None else _fp8_qkv(attn)
     heads = getattr(attn, "heads", None)
-    if (found is None and mxfp6 is None) or not heads or heads % world:
+    if (found is None and mxfp6 is None and fp8 is None) or not heads or heads % world:
         return False
-    parts, transposed = found if found is not None else ([(m.weight_packed, m.bias) for m in mxfp6], False)
+    if found is not None:
+        parts, transposed = found
+    elif mxfp6 is not None:
+        parts, transposed = [(m.weight_packed, m.bias) for m in mxfp6], False
+    else:
+        parts, transposed = [(m.weight_fp8, m.bias) for m in fp8], False
     out_features = parts[0][0].shape[0] if mxfp6 is None else mxfp6[0].out_features
     head_dim = out_features // heads
     per_rank = heads // world
@@ -847,37 +870,59 @@ def _prepare_grouped_qkv(attn: torch.nn.Module, world: int) -> bool:
                 device=device,
             )
             bias = None if parts[0][1] is None else torch.cat([b.index_select(0, rows) for _, b in parts])
-            if mxfp6 is None:
-                weight = torch.cat([w.index_select(0, rows) for w, _ in parts])
-                if transposed:
-                    weight = weight.t().contiguous()
-            else:
+            if mxfp6 is not None:
                 weight, scale = gather_packed_rows(
                     [(m.weight_packed, m.weight_scale, out_features, rows) for m in mxfp6]
                 )
                 attn.register_buffer(f"{_GROUPED}_s{g}", scale, persistent=False)
+            elif fp8 is not None:
+                weight, scale = gather_rows(fp8, rows)
+                attn.register_buffer(f"{_GROUPED}_s{g}", scale, persistent=False)
+            else:
+                weight = torch.cat([w.index_select(0, rows) for w, _ in parts])
+                if transposed:
+                    weight = weight.t().contiguous()
             attn.register_buffer(f"{_GROUPED}_w{g}", weight, persistent=False)
             attn.register_buffer(f"{_GROUPED}_b{g}", bias, persistent=False)
             offset += h
     attn._xfuser_sdma_qkv_layout = (world, sizes, head_dim)
     attn._xfuser_sdma_qkv_transposed = transposed
-    attn._xfuser_sdma_qkv_mxfp6 = mxfp6 is not None
+    attn._xfuser_sdma_qkv_format = "mxfp6" if mxfp6 is not None else "fp8" if fp8 is not None else None
     for g in range(len(sizes)):
         _order(attn, f"{_GROUPED}_w{g}", lambda attn, x, g=g: _group_projection(attn, x, g))
     return True
 
 
-def _group_projection(attn, x, g):
-    """Head group `g`'s Q/K/V projection of `x`, from the rows `_prepare_grouped_qkv` copied."""
+def _group_projection(attn, x, g, quantized=None, after=None):
+    """Head group `g`'s Q/K/V projection of `x`, from the rows `_prepare_grouped_qkv` copied.
+    `quantized`, `after`: `x` quantized once for all groups (`_traced_fp8_input`), and the previous
+    group's send token, an input of the GEMM so that the graph issues it after that send."""
     weight, bias = getattr(attn, f"{_GROUPED}_w{g}"), getattr(attn, f"{_GROUPED}_b{g}")
-    if not attn._xfuser_sdma_qkv_mxfp6:
+    if attn._xfuser_sdma_qkv_format is None:
         return torch.nn.functional.linear(x, weight.t() if attn._xfuser_sdma_qkv_transposed else weight, bias)
+    scale = getattr(attn, f"{_GROUPED}_s{g}")
+    if attn._xfuser_sdma_qkv_format == "fp8":
+        return fp8_per_token_linear(x, weight, scale, bias, quantized=quantized, after=after)
     world, sizes, head_dim = attn._xfuser_sdma_qkv_layout
     out_features = 3 * world * sizes[g][0] * head_dim
-    scale = getattr(attn, f"{_GROUPED}_s{g}")
     qkv = torch.ops.xfuser.mxfp6_gemm(x.reshape(-1, x.shape[-1]), weight, scale, out_features, x.shape[-1])
     qkv = qkv.reshape(*x.shape[:-1], out_features)
     return qkv if bias is None else qkv + bias
+
+
+def _traced_fp8_input(attn, x):
+    """`x`'s FP8 codes and scales for every head group's per-token FP8 GEMM, quantized in the graph
+    torch.compile traces where `fp8_per_token_linear.quantize_inputs_in_graph` chose the Q/K/V
+    linears; else None. One quantization for all groups: each one Inductor fuses into a LayerNorm
+    producing `x` adds a reduction to it, which can change its summation order (fp8_per_token_linear's
+    module docstring)."""
+    if attn._xfuser_sdma_qkv_format != "fp8":
+        return None
+    if not all(m.quantize_input_in_graph for m in (attn.to_q, attn.to_k, attn.to_v)):
+        return None
+    if not torch.compiler.is_compiling():  # eagerly, each traced op would be a pass over x
+        return None
+    return quantize_traced(x, getattr(attn, f"{_GROUPED}_w0").dtype)
 
 
 def grouped_qkv_attention(
@@ -920,9 +965,12 @@ def grouped_qkv_attention(
         return None
     spec = ulysses.encode(world, batch, head_dim, [rows] * 3, [per_rank] * 3, [(0, 0)] * 3, groups)
 
+    quantized = _traced_fp8_input(attn, hidden_states)
+
     def produce(token, g):
-        if token is None:
-            qkv = _group_projection(attn, hidden_states, g)
+        if token is None or quantized is not None:
+            # Quantized in the graph, a group's GEMM alone is issued after the previous group's send.
+            qkv = _group_projection(attn, hidden_states, g, quantized, after=token)
         else:
             anchor = getattr(attn, f"{_GROUPED}_w{g}")
             out_features = 3 * world * sizes[g][0] * head_dim

@@ -16,6 +16,7 @@ from xfuser.core.spectral_progressive_diffusion.hooks import (
 from xfuser.core.utils.runner_utils import log, resize_and_crop_image
 from xfuser.envs import PACKAGES_CHECKER
 from xfuser.model_executor.cache.presets import CacheDitAdapterConfig, DBCachePreset, DBCacheSettings
+from xfuser.model_executor.layers import usp_sdma
 from xfuser.model_executor.models.runner_models.base_model import (
     DIFFUSERS_FROM_SOURCE,
     DefaultInputValues,
@@ -160,6 +161,23 @@ class _Flux3Model(xFuserModel):
     def _post_load_and_state_initialization(self, input_args: dict) -> None:
         super()._post_load_and_state_initialization(input_args)
         self._expose_transformer_signature()
+        if self.config.use_torch_compile and usp_sdma.overlap_qkv():
+            self._quantize_fp8_inputs_in_graph()
+
+    def _quantize_fp8_inputs_in_graph(self) -> None:
+        """Have the per-token FP8 Q, K and V linears quantize their input, a block's LayerNorm-modulate
+        output, once in the compiled graph where they project one head group at a time. The gate-up
+        projection takes the same input but keeps AITER's quantization (fp8_per_token_linear's module
+        docstring)."""
+        from xfuser.model_executor.layers.fp8_per_token_linear import quantize_inputs_in_graph
+        from xfuser.model_executor.models.transformers.transformer_flux3 import flux3_qkv_linears
+
+        count = quantize_inputs_in_graph(flux3_qkv_linears(self.pipe.transformer))
+        if count:
+            log(
+                f"transformer: {count} FP8 Q/K/V linears quantize their input in the compiled graph "
+                "where projected one head group at a time."
+            )
 
     def _expose_transformer_signature(self) -> None:
         """Show the denoise step the transformer's real forward parameters.

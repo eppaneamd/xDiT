@@ -186,6 +186,11 @@ def flux3_attn_modules(transformer) -> list[torch.nn.Module]:
     return [block.attn for block in blocks]
 
 
+def flux3_qkv_linears(transformer) -> list[torch.nn.Module]:
+    """The Q, K and V linears of every FLUX.3 attention module, in execution order."""
+    return [linear for attn in flux3_attn_modules(transformer) for linear in (attn.to_q, attn.to_k, attn.to_v)]
+
+
 class xFuserFlux3Transformer2DWrapper(Flux3Transformer2DModel):
     """Sequence-parallel FLUX.3 transformer.
 
