@@ -8,6 +8,7 @@ from diffusers.models.embeddings import apply_rotary_emb
 from diffusers.models.modeling_outputs import Transformer2DModelOutput
 from diffusers.models.transformers.transformer_flux3 import (
     Flux3Attention,
+    Flux3FeedForward,
     Flux3Transformer2DModel,
     _get_qkv_projections,
 )
@@ -21,6 +22,7 @@ from xfuser.core.distributed import (
 )
 from xfuser.core.distributed.fp8_comms import register_fp8_comms_eligible_modules
 from xfuser.model_executor.layers import usp_sdma
+from xfuser.model_executor.layers.fused_gateup_swiglu_flux3_flydsl import gateup_swiglu
 from xfuser.model_executor.layers.fused_qkv_norm_rope_flux3_flydsl import qkv_norm_rope_pack, serves_fp8
 from xfuser.model_executor.layers.usp import USP, attention
 from xfuser.model_executor.models.transformers.transformers_utils import (
@@ -175,15 +177,30 @@ class xFuserFlux3SdmaAttnProcessor(xFuserFlux3AttnProcessor):
         return super().__call__(attn, hidden_states, attention_mask, image_rotary_emb)
 
 
-def flux3_attn_modules(transformer) -> list[torch.nn.Module]:
-    """Return every FLUX.3 attention module that executes USP, in execution order."""
-    blocks = (
+class xFuserFlux3FeedForward(Flux3FeedForward):
+    """Flux3FeedForward whose gate-up linear and SwiGLU run as one AITER FlyDSL GEMM where the call
+    takes it (``fused_gateup_swiglu_flux3_flydsl.gateup_swiglu``), and as diffusers' forward otherwise."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        hidden = gateup_swiglu(self.linear_in, x)
+        if hidden is None:
+            return super().forward(x)
+        return self.linear_out(hidden)
+
+
+def flux3_blocks(transformer) -> tuple[torch.nn.Module, ...]:
+    """Return every FLUX.3 transformer block, in execution order."""
+    return (
         *transformer.txt_mode_blocks,
         *transformer.mode_blocks["image"],
         *transformer.mode_blocks["image_cond"],
         *transformer.single_transformer_blocks,
     )
-    return [block.attn for block in blocks]
+
+
+def flux3_attn_modules(transformer) -> list[torch.nn.Module]:
+    """Return every FLUX.3 attention module that executes USP, in execution order."""
+    return [block.attn for block in flux3_blocks(transformer)]
 
 
 class xFuserFlux3Transformer2DWrapper(Flux3Transformer2DModel):
@@ -229,6 +246,9 @@ class xFuserFlux3Transformer2DWrapper(Flux3Transformer2DModel):
             for block in blocks:
                 block.attn.processor = processor
         register_fp8_comms_eligible_modules(self, flux3_attn_modules(self))
+        for block in flux3_blocks(self):
+            if type(block.ff) is Flux3FeedForward:
+                block.ff.__class__ = xFuserFlux3FeedForward
         # The RoPE tables and modulations every compiled block of a step reads, and the
         # RoPE tables (float64, many small kernels) and text projection of a call's ids and
         # prompt embeddings, which its steps share.
