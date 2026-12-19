@@ -59,6 +59,18 @@ an explicit YAML schedule cannot be combined with the simple schedule flags.
 Do not mix INT8 with other formats. Advanced target overrides require a
 profile with two precision formats.
 
+On `gfx950` with AITER's per-token FP8, `XFUSER_FP8_GATEUP_SWIGLU=1` runs the
+gate-up GEMM and SwiGLU of each FLUX.3 feed-forward as one AITER kernel:
+
+- It applies to calls of 3,000 tokens or more per GPU, up to the kernel's
+  buffer limit.
+- It needs `flydsl_8wave_gemm_a8_swiglu`, from
+  [ROCm/aiter#9967](https://github.com/ROCm/aiter/pull/9967). Without it, or
+  under CPU offload, the runner logs a warning and the feed-forwards keep their
+  linears.
+- It can change the output, and each feed-forward set up for the kernel keeps
+  a second copy of its FP8 gate-up weight.
+
 ## Examples
 
 FP8 on RDNA 4, including the supported FLUX text encoder:

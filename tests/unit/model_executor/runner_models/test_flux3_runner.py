@@ -319,3 +319,64 @@ def test_a_guided_base_step_counts_both_branches(build_flux3, guidance_scale, cf
 
 def test_the_distilled_model_runs_one_forward_per_step(build_flux3):
     assert build_flux3()._calculate_hybrid_attention_step_multiplier({"guidance_scale": None}) == 1
+
+
+def _per_token_feedforward():
+    """A small Flux3FeedForward on per-token FP8 linears holding host tensors."""
+    from diffusers.models.transformers.transformer_flux3 import Flux3FeedForward
+
+    from xfuser.model_executor.layers.fp8_per_token_linear import xFuserFP8PerTokenLinear
+
+    ff = Flux3FeedForward(dim=32, dim_out=32, inner_dim=16)
+    for name, (k, n) in (("linear_in", (32, 32)), ("linear_out", (16, 32))):
+        layer = xFuserFP8PerTokenLinear(k, n, bias=False, device="meta", dtype=torch.bfloat16)
+        layer.weight_fp8 = torch.nn.Parameter(torch.zeros(n, k).to(torch.float8_e4m3fn), requires_grad=False)
+        layer.register_buffer("weight_scale", torch.ones(1, n))
+        setattr(ff, name, layer)
+    return ff
+
+
+@pytest.mark.parametrize(
+    ("offload", "reason"),
+    [
+        (None, "aiter.ops.flydsl.gemm_a8w8_8wave_swiglu is not installed; ROCm/aiter#9967 adds"),
+        ("enable_group_cpu_offload", "CPU offload is on"),
+        ("enable_model_cpu_offload", "CPU offload is on"),
+        ("enable_sequential_cpu_offload", "CPU offload is on"),
+    ],
+)
+def test_the_fused_gateup_swiglu_warns_and_keeps_every_feedforward_where_it_cannot_run(
+    build_flux3, monkeypatch, offload, reason
+):
+    """XFUSER_FP8_GATEUP_SWIGLU=1 without the kernel (no ROCm/aiter#9967), or under CPU offload."""
+    import logging
+    import sys
+
+    from xfuser.core.utils import aiter_imports, runner_utils
+    from xfuser.model_executor.layers import fp8_per_token_swiglu as swiglu
+
+    model = build_flux3("FLUX.3-image-klein-base")
+    if offload is not None:
+        monkeypatch.setattr(model.config, offload, True)
+    monkeypatch.setattr(aiter_imports, "_import_errors", {})
+    monkeypatch.setitem(sys.modules, swiglu._KERNEL_MODULE, None)
+    blocks = [SimpleNamespace(ff=_per_token_feedforward()) for _ in range(4)]
+    model.pipe = SimpleNamespace(
+        transformer=SimpleNamespace(
+            txt_mode_blocks=blocks[:1],
+            mode_blocks={"image": blocks[1:2], "image_cond": blocks[2:3]},
+            single_transformer_blocks=blocks[3:],
+        )
+    )
+    records = []
+    handler = logging.Handler(level=logging.WARNING)
+    handler.emit = records.append
+    runner_utils.logger.addHandler(handler)
+    try:
+        model._fuse_fp8_gateup_swiglu()
+    finally:
+        runner_utils.logger.removeHandler(handler)
+
+    (warning,) = [record.getMessage() for record in records]
+    assert "0 of 4 feed-forwards" in warning and reason in warning
+    assert all(type(block.ff).__name__ == "Flux3FeedForward" for block in blocks)
