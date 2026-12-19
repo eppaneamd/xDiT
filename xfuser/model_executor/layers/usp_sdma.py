@@ -520,6 +520,8 @@ def _sdma_ulysses_send(
 # found by the address of a tensor its module owns: a graph input, where a key of its own would
 # be a constant that differs per block, and every block would compile again.
 _ORDERED: List[tuple] = []
+# The anchors' addresses as `_project` last saw them, each mapped to its entry's index.
+_AT: Dict[int, int] = {}
 
 
 def _order(owner: torch.nn.Module, anchor: str, project=torch.nn.Module.__call__) -> None:
@@ -549,10 +551,23 @@ def after(token, module: torch.nn.Module, x):
 def _project(x: torch.Tensor, anchor: torch.Tensor) -> torch.Tensor:
     """The registered projection that `anchor` finds, run on `x`."""
     # Addresses as of this call: a loader or a move may have replaced the tensor since `prepare`.
-    for ref, name, project in _ORDERED:
-        tensor = getattr(ref(), name, None)
-        if tensor is not None and tensor.data_ptr() == anchor.data_ptr():
-            return project(ref(), x)
+    # A call reads the one entry `_AT` maps the address to, not every entry. The map is rebuilt
+    # when the address is not in it, or its entry's owner is gone or its tensor has moved.
+    address = anchor.data_ptr()
+    for rebuild in (False, True):
+        if rebuild:
+            _AT.clear()
+            for index, (ref, name, _) in enumerate(_ORDERED):
+                tensor = getattr(ref(), name, None)
+                if tensor is not None:
+                    _AT.setdefault(tensor.data_ptr(), index)
+        index = _AT.get(address)
+        if index is not None and index < len(_ORDERED):
+            ref, name, project = _ORDERED[index]
+            owner = ref()
+            tensor = getattr(owner, name, None)
+            if tensor is not None and tensor.data_ptr() == address:
+                return project(owner, x)
     raise LookupError("no SDMA projection is registered for this tensor")
 
 

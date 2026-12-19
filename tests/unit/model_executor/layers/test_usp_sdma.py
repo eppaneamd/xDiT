@@ -364,6 +364,49 @@ def test_q_k_first_v_projection_is_found_with_a_tensor_subclass_weight(monkeypat
     torch.testing.assert_close(usp_sdma.after(torch.empty(0), v, x), v(x), rtol=0, atol=0)
 
 
+class _CountedLinear(torch.nn.Linear):
+    """Counts the reads of its SDMA anchor."""
+
+    reads = 0
+
+    def __getattr__(self, name):
+        if name == "_xfuser_sdma_anchor":
+            _CountedLinear.reads += 1
+        return super().__getattr__(name)
+
+
+def test_a_projection_is_found_without_reading_every_registered_anchor(monkeypatch):
+    """The ops look a projection up on every call: once a lookup has mapped the anchors'
+    addresses, a lookup reads the anchor it finds alone, not every registered one."""
+    monkeypatch.setattr(usp_sdma, "_ORDERED", [])
+    modules = [_CountedLinear(4, 4) for _ in range(50)]
+    for module in modules:
+        usp_sdma.order(module)
+    x = torch.randn(3, 4)
+    anchor = usp_sdma._anchor(modules[-1])
+    usp_sdma._project(x, anchor)
+    monkeypatch.setattr(_CountedLinear, "reads", 0)
+    for _ in range(3):
+        torch.testing.assert_close(usp_sdma._project(x, anchor), modules[-1](x), rtol=0, atol=0)
+    assert _CountedLinear.reads == 3
+
+
+def test_a_projection_is_found_after_its_anchor_moves(monkeypatch):
+    """A loader or a move may replace an anchor after a lookup mapped its address: the old address
+    then finds no projection, and the new one finds the module's."""
+    monkeypatch.setattr(usp_sdma, "_ORDERED", [])
+    first, second = torch.nn.Linear(4, 4), torch.nn.Linear(4, 4)
+    for module in (first, second):
+        usp_sdma.order(module)
+    x = torch.randn(3, 4)
+    old = usp_sdma._anchor(first)
+    usp_sdma._project(x, old)
+    first._xfuser_sdma_anchor = torch.empty(1)
+    with pytest.raises(LookupError):
+        usp_sdma._project(x, old)
+    torch.testing.assert_close(usp_sdma._project(x, usp_sdma._anchor(first)), first(x), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("sharded", [False, True])
 def test_mxfp6_q_k_v_are_grouped_only_when_whole_on_this_rank(sharded):
     """Under FSDP the packed weights are DTensors: such a module keeps its one projection."""
