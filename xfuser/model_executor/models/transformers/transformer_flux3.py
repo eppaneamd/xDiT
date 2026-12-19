@@ -8,6 +8,8 @@ from diffusers.models.embeddings import apply_rotary_emb
 from diffusers.models.modeling_outputs import Transformer2DModelOutput
 from diffusers.models.transformers.transformer_flux3 import (
     Flux3Attention,
+    Flux3FeedForward,
+    Flux3SwiGLU,
     Flux3Transformer2DModel,
     _get_qkv_projections,
 )
@@ -20,7 +22,7 @@ from xfuser.core.distributed import (
     get_ulysses_parallel_group,
 )
 from xfuser.core.distributed.fp8_comms import register_fp8_comms_eligible_modules
-from xfuser.model_executor.layers import usp_sdma
+from xfuser.model_executor.layers import fp8_per_token_swiglu, usp_sdma
 from xfuser.model_executor.layers.fused_qkv_norm_rope_flux3_flydsl import qkv_norm_rope_pack, serves_fp8
 from xfuser.model_executor.layers.usp import USP, attention
 from xfuser.model_executor.models.transformers.transformers_utils import (
@@ -184,6 +186,28 @@ def flux3_attn_modules(transformer) -> list[torch.nn.Module]:
         *transformer.single_transformer_blocks,
     )
     return [block.attn for block in blocks]
+
+
+def flux3_feedforwards(transformer) -> list[torch.nn.Module]:
+    """The SwiGLU feed-forward of every FLUX.3 block, in execution order."""
+    blocks = (
+        *transformer.txt_mode_blocks,
+        *transformer.mode_blocks["image"],
+        *transformer.mode_blocks["image_cond"],
+        *transformer.single_transformer_blocks,
+    )
+    return [block.ff for block in blocks if type(block.ff) is Flux3FeedForward and type(block.ff.act_fn) is Flux3SwiGLU]
+
+
+class xFuserFlux3Fp8SwiGLUFeedForward(Flux3FeedForward):
+    """Flux3FeedForward whose gate-up GEMM and SwiGLU run as AITER's fused kernel where a call takes it
+    (``fp8_per_token_swiglu.gateup_swiglu``), and as its own forward otherwise."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        hidden = fp8_per_token_swiglu.gateup_swiglu(self, x)
+        if hidden is None:
+            return super().forward(x)
+        return self.linear_out(hidden)
 
 
 class xFuserFlux3Transformer2DWrapper(Flux3Transformer2DModel):
