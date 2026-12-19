@@ -71,6 +71,13 @@ gate-up GEMM and SwiGLU of each FLUX.3 feed-forward as one AITER kernel:
 - It can change the output, and each feed-forward set up for the kernel keeps
   a second copy of its FP8 gate-up weight.
 
+With AITER's per-token FP8, `XFUSER_FP8_FF_DOWN_SOLUTION=1` runs the per-token
+FP8 GEMMs of one shape, (M, N, K) = (4116, 3072, 9216), on a fixed hipBLASLt
+solution. That is FLUX.3 klein base's feed-forward down GEMM at 2048x2048
+under Ulysses 4 with an 80-token text window. A check at load keeps
+hipBLASLt's default unless the solution is listed for the GEMM, is the recorded
+kernel, and gives the default's output bit for bit on a probe.
+
 ## Examples
 
 FP8 on RDNA 4, including the supported FLUX text encoder:
