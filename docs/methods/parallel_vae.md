@@ -29,17 +29,35 @@ the unsplit attention at two scopes:
   a batch of two at 1024x1024 and 1040x1040. It was emulated on one GPU, with
   FLUX.3's VAE mid-block attention shape (one head of 512 dimensions) and random
   weights.
-- The decoded image is the same to the bit on 2 and 8 GPUs at 1024x1024,
-  1040x1040 and 2048x2048, with FLUX.3's VAE architecture and random weights.
+- In the parallel decode on 2 and 8 GPUs at 1024x1024, 1040x1040 and 2048x2048,
+  the mid block's output, the attention included, is the same to the bit, with
+  FLUX.3's VAE architecture and random weights. The rows the 2D adapter decodes
+  after the mid block run the same code with and without the split. On 8 GPUs,
+  the decoded image did not repeat bit for bit from one decode to the next on
+  some nodes, also without the split: at 1040x1040 on MI355X and MI350X (on
+  MI350X with main's tree too), and at 1024x1024 on MI350X. In the one run that
+  checksummed each module's output while the image varied (MI350X, 1040x1040),
+  the first difference came after the mid block.
+
+On MI355X at 1040x1040 on 8 GPUs:
+
+- Split and stock decodes alternated in one process on two nodes. The
+  attention output was the same to the bit on both. On the node that
+  checksummed every module, the mid block's output had the same per-row
+  checksums.
+- Between a process with the split and one without it, every module's per-row
+  checksums matched on one node. On another, the attention output's differed
+  on every rank, 7 of them from equal Q, K and V, and so did the decoder
+  output's. What makes them differ is not identified.
 
 Other sizes and aspect ratios, batches, rank counts and head shapes, and other
-VAEs that DistVAE's 2D adapter decodes, were not measured, nor were MI355X and
-other PyTorch and HIP versions. On gfx950 in bf16, the split runs at all of them
+VAEs that DistVAE's 2D adapter decodes, were not measured, nor were other
+PyTorch and HIP versions. On gfx950 in bf16, the split runs at all of them
 by default, wherever the latent image has at least as many positions as there
 are ranks.
 
 On another gfx950 setup, the accelerator test
-`test_vae_mid_attention_split_bitwise.py` repeats both comparisons. To check
+`test_vae_mid_attention_split_bitwise.py` repeats both checks. To check
 another arch, add it to `_ARCHS_SPLITTING_MID_BLOCK_ATTENTION` and run this test.
 
 ```bash

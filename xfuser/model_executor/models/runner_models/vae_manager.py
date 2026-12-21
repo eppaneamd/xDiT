@@ -96,17 +96,20 @@ _SLOW_HEAD_DIM = 384
 _PADDED_HEAD_DIM = 512
 
 # The archs where splitting the parallel VAE's mid-block attention by query rows gave the stock processor's output to
-# the bit, in bf16. Measured only on MI350X, with torch 2.14 and HIP 7.18, for one head of 512 dimensions
+# the bit, in bf16. Measured on MI350X, with torch 2.14 and HIP 7.18, for one head of 512 dimensions
 # (test_vae_mid_attention_split_bitwise.py):
 # - the attention output, emulated on one GPU with random weights, for groups of 2 to 8 ranks at 512x512, 1024x1024,
 #   1040x1040, 2048x2048 and 4096x4096, and at a batch of two at 1024x1024 and 1040x1040;
-# - the whole decode of FLUX.3's VAE architecture with random weights, on 2 and 8 GPUs at 1024x1024, 1040x1040 and
-#   2048x2048.
-# With FLUX.3's VAE weights on 8 GPUs, the decode matched at 2048x2048 in two runs and at 1024x1024 in one of two; in
-# the other, every 1024x1024 decode returned different bytes, with and without the split, for a reason not found.
+# - the mid block's output, the attention included, in the parallel decode of FLUX.3's VAE architecture with random
+#   weights, on 2 and 8 GPUs at 1024x1024, 1040x1040 and 2048x2048.
+# The rows decoded after the mid block run the same code with and without the split. On 8 GPUs the decoded image did
+# not repeat bit for bit from one stock decode to the next on some nodes, also without the split
+# (docs/methods/parallel_vae.md). On MI355X at 1040x1040 on 8 GPUs, the split's attention output was the stock one to
+# the bit within one process, on two nodes. Between a process with the split and one without it, it matched on one
+# node and differed on every rank on another, for a reason not identified.
 # The split also runs at other sizes, aspect ratios, batches, rank counts and head shapes, on other VAEs that DistVAE's
-# 2D adapter decodes, on MI355X, and with other torch and HIP versions, wherever the latent image has at least as many
-# positions as there are ranks. None of those was measured.
+# 2D adapter decodes, and with other torch and HIP versions, wherever the latent image has at least as many positions
+# as there are ranks. None of those was measured.
 _ARCHS_SPLITTING_MID_BLOCK_ATTENTION = ("gfx950",)
 
 

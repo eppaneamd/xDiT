@@ -132,16 +132,26 @@ def _decode_worker(rank, world_size, init_method, size):
     F.scaled_dot_product_attention = lambda query, *args, **kwargs: (
         rows.append(query.shape[2]) or sdpa(query, *args, **kwargs)
     )
+    # The outputs of the mid-block attention and of the whole mid block. The mid block is the last module the split
+    # reaches: after it the 2D adapter shards rows, and the decode runs the same code with and without the split.
+    outputs = {"attention": [], "mid block": []}
+    hooks = [
+        module.register_forward_hook(lambda hooked, args, output, kept=kept: kept.append(output.detach().clone()))
+        for module, kept in ((attn, outputs["attention"]), (vae.decoder.decoder.mid_block, outputs["mid block"]))
+    ]
     try:
         with torch.inference_mode():
             split = vae.decode(latents).sample
             attn.set_processor(attn.processor.stock)
-            stock = vae.decode(latents).sample
+            vae.decode(latents)
     finally:
         F.scaled_dot_product_attention = sdpa
+        for hook in hooks:
+            hook.remove()
 
     assert split.shape == (1, 3, height, width)
-    assert torch.equal(split, stock), f"rank {rank} of {world_size}"
+    for name, (with_split, stock) in outputs.items():
+        assert torch.equal(with_split, stock), f"{name}, rank {rank} of {world_size}"
     positions = (height // 8) * (width // 8)
     base, extra = divmod(positions, world_size)
     assert rows == [base + (rank < extra), positions]
@@ -150,6 +160,13 @@ def _decode_worker(rank, world_size, init_method, size):
 @pytest.mark.multi_gpu
 @pytest.mark.parametrize("size", DECODE_SIZES)
 @pytest.mark.parametrize("world_size", [2, 8])
-def test_parallel_vae_decode_with_the_split_is_the_stock_decode(accelerator_ranks, size, world_size):
+def test_parallel_vae_decode_with_the_split_has_the_stock_mid_block(accelerator_ranks, size, world_size):
+    """The real parallel decode, on 2 and 8 GPUs: the mid block's output with the split is the stock one to the bit.
+
+    The image is not compared: on 8 ranks, the decoded image did not repeat bit for bit from one stock decode to the
+    next on some nodes, at 1040x1040 on MI355X and MI350X (on MI350X with main's tree too) and at 1024x1024 on MI350X.
+    In the one run that checksummed each module's output while the image varied (MI350X, 1040x1040), the first
+    difference came after the mid block.
+    """
     _require_split_arch()
     accelerator_ranks(_decode_worker, world_size=world_size, timeout=600, args=(size,))
