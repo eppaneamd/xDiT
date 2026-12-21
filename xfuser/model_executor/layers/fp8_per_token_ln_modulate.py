@@ -44,6 +44,8 @@ except ImportError:  # pragma: no cover - only where Triton is absent; requested
     triton = None
 
 GATE = "XFUSER_FLUX3_LN_MOD_FP8"
+# Adds a block's gated residual in the next block's kernel (residual_ln_modulate_fp8); needs GATE.
+RESIDUAL_GATE = "XFUSER_FLUX3_RESIDUAL_LN_MOD_FP8"
 
 FP8_DTYPE = torch.float8_e4m3fn
 FP8_MAX = float(torch.finfo(FP8_DTYPE).max)
@@ -60,13 +62,20 @@ _PROBE_ROWS = 96
 _PROBE_TEXT_ROWS = 16
 _PROBE_SEED = 20261218
 
-# Whether this process has logged the kernel's first call outside the probe.
-_announced = False
+# The ops whose first call this process has logged (the probe calls the kernel outside them).
+_announced = set()
 
 
-def requested() -> bool:
-    """Whether XFUSER_FLUX3_LN_MOD_FP8 asks for the kernel (any value but 0; unset is 0)."""
-    return os.environ.get(GATE, "0") != "0"
+def requested(gate: str = GATE) -> bool:
+    """Whether ``gate``, XFUSER_FLUX3_LN_MOD_FP8 or RESIDUAL_GATE, asks for its path (any value but 0; unset is 0)."""
+    return os.environ.get(gate, "0") != "0"
+
+
+def _announce(op: str, message: str) -> None:
+    if op not in _announced:
+        _announced.add(op)
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        logger.info(f"rank {rank}: {message}")
 
 
 def k_reason(k: int) -> Optional[str]:
@@ -117,6 +126,42 @@ if triton is not None:
         return tl.where(in_a, va, vb).to(tl.float32)
 
     @triton.jit
+    def _load_residual_row(
+        ha_ptr,
+        hb_ptr,
+        at_ptr,
+        ff_ptr,
+        ga_ptr,
+        gb_ptr,
+        hoa_ptr,
+        hob_ptr,
+        ha_off,
+        hb_off,
+        at_off,
+        ff_off,
+        hoa_off,
+        hob_off,
+        in_a,
+        in_b,
+        xmask,
+        C: tl.constexpr,
+        r0_base,
+        K: tl.constexpr,
+        R0: tl.constexpr,
+    ):
+        # Chunk C of the previous block's gated residual h + gate * (attn + ff), as Inductor's fused kernel forms it:
+        # float32 from the bf16 inputs, one rounding to bf16. Stored as this block's input, and returned as
+        # _load_row returns that input.
+        h, m, r0_index, r0_mask = _load_row(ha_ptr, hb_ptr, ha_off, hb_off, in_a, in_b, xmask, C, r0_base, K, R0)
+        a = tl.load(at_ptr + (at_off + r0_index), m, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        f = tl.load(ff_ptr + (ff_off + r0_index), m, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        g = _feature(ga_ptr, gb_ptr, r0_index, r0_mask, in_a, in_b)
+        hn = (h + g * (a + f)).to(tl.bfloat16)
+        tl.store(hoa_ptr + (hoa_off + r0_index), hn, m & in_a)
+        tl.store(hob_ptr + (hob_off + r0_index), hn, m & in_b)
+        return hn.to(tl.float32), m, r0_index, r0_mask
+
+    @triton.jit
     def _modulate(v, mean, m2, sc, sh, K: tl.constexpr, EPS: tl.constexpr):
         # Inductor's order, in float32: (scale + 1) * ((x - mean) * rsqrt(m2 / K + eps)) + shift.
         one = tl.full([1, 1], 1.0, tl.float32)
@@ -145,12 +190,22 @@ if triton is not None:
         sca_ptr,
         shb_ptr,
         scb_ptr,
+        at_ptr,
+        ff_ptr,
+        ga_ptr,
+        gb_ptr,
+        hoa_ptr,
+        hob_ptr,
         q_ptr,
         s_ptr,
         M,
         T,
         stride_xa,
         stride_xb,
+        stride_at,
+        stride_ff,
+        stride_hoa,
+        stride_hob,
         stride_q,
         K: tl.constexpr,
         EPS: tl.constexpr,
@@ -158,8 +213,11 @@ if triton is not None:
         FP8_MAX_: tl.constexpr,
         R0: tl.constexpr,
         NCHUNK: tl.constexpr,
+        RESIDUAL: tl.constexpr,
     ):
         # Rows 0..T-1 are segment a (text rows), rows T..M-1 segment b (content rows), each with its shift and scale.
+        # RESIDUAL: x is the previous block's input h, and the rows are h + gate * (attn + ff), stored to ho; attn
+        # and ff hold all M rows, text rows first, and each segment has its gate.
         xindex = tl.program_id(0) + tl.arange(0, 1)[:, None]
         xmask = xindex < M
         r0_base = tl.arange(0, R0)[None, :]
@@ -172,12 +230,64 @@ if triton is not None:
 
         # 1. The mean and m2: a Welford step per lane and chunk, then the cross-lane tree. A lane's count after
         #    chunk 1 is 2, so its division is a multiply by 1/2.
-        v0, m0, r0, rm0 = _load_row(xa_ptr, xb_ptr, xa_off, xb_off, in_a, in_b, xmask, 0, r0_base, K, R0)
+        if RESIDUAL:
+            at_off, ff_off = row * stride_at, row * stride_ff
+            hoa_off, hob_off = row * stride_hoa, (row - T) * stride_hob
+            v0, m0, r0, rm0 = _load_residual_row(
+                xa_ptr,
+                xb_ptr,
+                at_ptr,
+                ff_ptr,
+                ga_ptr,
+                gb_ptr,
+                hoa_ptr,
+                hob_ptr,
+                xa_off,
+                xb_off,
+                at_off,
+                ff_off,
+                hoa_off,
+                hob_off,
+                in_a,
+                in_b,
+                xmask,
+                0,
+                r0_base,
+                K,
+                R0,
+            )
+        else:
+            v0, m0, r0, rm0 = _load_row(xa_ptr, xb_ptr, xa_off, xb_off, in_a, in_b, xmask, 0, r0_base, K, R0)
         mean = tl.where(m0, v0, 0.0)
         m2 = tl.zeros([1, R0], tl.float32)
         weight = tl.where(m0, 1.0, 0.0)
         if NCHUNK > 1:
-            v1, m1, r1, rm1 = _load_row(xa_ptr, xb_ptr, xa_off, xb_off, in_a, in_b, xmask, 1, r0_base, K, R0)
+            if RESIDUAL:
+                v1, m1, r1, rm1 = _load_residual_row(
+                    xa_ptr,
+                    xb_ptr,
+                    at_ptr,
+                    ff_ptr,
+                    ga_ptr,
+                    gb_ptr,
+                    hoa_ptr,
+                    hob_ptr,
+                    xa_off,
+                    xb_off,
+                    at_off,
+                    ff_off,
+                    hoa_off,
+                    hob_off,
+                    in_a,
+                    in_b,
+                    xmask,
+                    1,
+                    r0_base,
+                    K,
+                    R0,
+                )
+            else:
+                v1, m1, r1, rm1 = _load_row(xa_ptr, xb_ptr, xa_off, xb_off, in_a, in_b, xmask, 1, r0_base, K, R0)
             delta = v1 - mean
             mean_n = mean + delta * 0.5
             m2_n = m2 + delta * (v1 - mean_n)
@@ -232,6 +342,61 @@ def empty_codes(rows: int, k: int, device: torch.device) -> Tuple[torch.Tensor, 
     )
 
 
+def _launch(k, eps, a, b, t_rows, out, residual=None):
+    """The kernel on segment a's ``t_rows`` rows, then segment b's; each segment (rows [n, K], shift, scale, gate),
+    the [K] rows bf16 and the gate None without ``residual``: (attn [M, K], ff [M, K], segment a's and b's
+    outputs) of the residual form, whose segment rows are the previous block's input. Writes ``out``, the codes and
+    scales of all M rows (`empty_codes`), and returns them."""
+    (xa, sha, sca, ga), (xb, shb, scb, gb) = a, b
+    m_rows = t_rows + xb.shape[0]
+    codes, scales = out
+    if m_rows:
+        # Without residual, the residual form's pointers are unread: any tensor of the call stands in.
+        at, fo, hoa, hob = residual if residual is not None else (xb, xb, xb, xb)
+        _ln_modulate_fp8_kernel[(m_rows,)](
+            xa,
+            xb,
+            sha,
+            sca,
+            shb,
+            scb,
+            at,
+            fo,
+            shb if ga is None else ga,
+            shb if gb is None else gb,
+            hoa,
+            hob,
+            codes,
+            scales,
+            m_rows,
+            t_rows,
+            xa.stride(0),
+            xb.stride(0),
+            at.stride(0),
+            fo.stride(0),
+            hoa.stride(0),
+            hob.stride(0),
+            codes.stride(0),
+            K=k,
+            EPS=eps,
+            INV_FP8_MAX_=INV_FP8_MAX,
+            FP8_MAX_=FP8_MAX,
+            R0=R0_BLOCK,
+            NCHUNK=triton.cdiv(k, R0_BLOCK),
+            RESIDUAL=residual is not None,
+            num_warps=NUM_WARPS,
+            num_stages=1,
+        )
+    return codes, scales
+
+
+def _width(k: int) -> int:
+    reason = k_reason(k)
+    if reason is not None:
+        raise ValueError(reason)
+    return k
+
+
 def ln_modulate_fp8(
     x: torch.Tensor,
     shift: torch.Tensor,
@@ -247,45 +412,66 @@ def ln_modulate_fp8(
     every row of ``x``. ``text``: None, or (rows, shift, scale) of a second segment, whose rows go first. ``out``: the
     codes and scales to write, as `empty_codes` gives them for all rows; new ones when None. Returns (codes [rows, K]
     float8_e4m3fn, scales [rows, 1] float32)."""
-    k = x.shape[-1]
-    reason = k_reason(k)
-    if reason is not None:
-        raise ValueError(reason)
-    xb, shb, scb = _rows(x, k, "x"), _feature_row(shift, k, "shift"), _feature_row(scale, k, "scale")
+    k = _width(x.shape[-1])
+    b = (_rows(x, k, "x"), _feature_row(shift, k, "shift"), _feature_row(scale, k, "scale"), None)
     if text is None:
-        xa, sha, sca = xb, shb, scb
-        t_rows = 0
+        a, t_rows = b, 0
     else:
-        xa = _rows(text[0], k, "text rows")
-        sha, sca = _feature_row(text[1], k, "text shift"), _feature_row(text[2], k, "text scale")
-        t_rows = xa.shape[0]
-    m_rows = t_rows + xb.shape[0]
-    codes, scales = empty_codes(m_rows, k, x.device) if out is None else out
-    if m_rows:
-        _ln_modulate_fp8_kernel[(m_rows,)](
-            xa,
-            xb,
-            sha,
-            sca,
-            shb,
-            scb,
-            codes,
-            scales,
-            m_rows,
-            t_rows,
-            xa.stride(0),
-            xb.stride(0),
-            codes.stride(0),
-            K=k,
-            EPS=eps,
-            INV_FP8_MAX_=INV_FP8_MAX,
-            FP8_MAX_=FP8_MAX,
-            R0=R0_BLOCK,
-            NCHUNK=triton.cdiv(k, R0_BLOCK),
-            num_warps=NUM_WARPS,
-            num_stages=1,
-        )
-    return codes, scales
+        a = (_rows(text[0], k, "text rows"), _feature_row(text[1], k, "text shift"))
+        a = (*a, _feature_row(text[2], k, "text scale"), None)
+        t_rows = a[0].shape[0]
+    out = empty_codes(t_rows + b[0].shape[0], k, x.device) if out is None else out
+    return _launch(k, eps, a, b, t_rows, out)
+
+
+def residual_ln_modulate_fp8(
+    h: torch.Tensor,
+    attn: torch.Tensor,
+    ff: torch.Tensor,
+    gate: torch.Tensor,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    text: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+    *,
+    eps: float,
+    out: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """A block's gated residual ``h + gate * (attn + ff)``, then `ln_modulate_fp8` of that sum, in one kernel.
+
+    The sum is formed as Inductor's fused kernel forms it: in float32 from the bf16 inputs, rounded once to bf16.
+    ``h`` [..., K] bf16, the block's input rows; ``attn`` and ``ff`` [..., K] bf16, its attention and feed-forward
+    outputs over the text rows, then ``h``'s; ``gate`` the block's [K] gate row, ``shift`` and ``scale`` the next
+    block's. ``text``: None, or (rows, gate, shift, scale) of the text segment. ``out``: the outputs to write, as
+    `empty_residual_outputs` gives them; new ones when None. Returns (codes, scales, the sum in ``h``'s shape, the
+    text rows' sum or None)."""
+    k = _width(h.shape[-1])
+    b = (_rows(h, k, "h"), _feature_row(shift, k, "shift"), _feature_row(scale, k, "scale"))
+    b = (*b, _feature_row(gate, k, "gate"))
+    if text is None:
+        a, t_rows = b, 0
+    else:
+        a = (_rows(text[0], k, "text h"), _feature_row(text[2], k, "text shift"))
+        a = (*a, _feature_row(text[3], k, "text scale"), _feature_row(text[1], k, "text gate"))
+        t_rows = a[0].shape[0]
+    attn_rows, ff_rows = _rows(attn, k, "attn"), _rows(ff, k, "ff")
+    if attn_rows.shape[0] != t_rows + b[0].shape[0] or ff_rows.shape[0] != attn_rows.shape[0]:
+        raise ValueError("attn and ff must hold the text rows, then h's")
+    out = empty_residual_outputs(h, None if text is None else text[0]) if out is None else out
+    codes, scales, h_out, h_text_out = out
+    outputs = (h_out.view(-1, k) if h_text_out is None else h_text_out.view(-1, k), h_out.view(-1, k))
+    _launch(k, eps, a, b, t_rows, (codes, scales), (attn_rows, ff_rows, *outputs))
+    return codes, scales, h_out, h_text_out
+
+
+def empty_residual_outputs(
+    h: torch.Tensor, h_text: Optional[torch.Tensor] = None
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """New outputs for `residual_ln_modulate_fp8` to write: the codes and scales of the text rows and ``h``'s, the
+    sum in ``h``'s shape, the text rows' sum (None without them)."""
+    k = h.shape[-1]
+    rows = h.numel() // k + (0 if h_text is None else h_text.numel() // k)
+    h_text_out = None if h_text is None else torch.empty(h_text.shape, dtype=torch.bfloat16, device=h.device)
+    return (*empty_codes(rows, k, h.device), torch.empty(h.shape, dtype=torch.bfloat16, device=h.device), h_text_out)
 
 
 @torch.library.custom_op("xfuser::fp8_per_token_ln_modulate", mutates_args=("codes", "scales"))
@@ -302,13 +488,9 @@ def _fp8_per_token_ln_modulate(
 ) -> None:
     """`ln_modulate_fp8` into the caller's ``codes`` and ``scales`` (`empty_codes`), as an op that torch.compile keeps
     whole; the text segment's three tensors or None."""
-    global _announced
     text = None if x_text is None else (x_text, shift_text, scale_text)
     ln_modulate_fp8(x, shift, scale, text, eps=eps, out=(codes, scales))
-    if not _announced:
-        _announced = True
-        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
-        logger.info(f"rank {rank}: a FLUX.3 block ran its LayerNorm-modulate and FP8 quantization as one kernel.")
+    _announce("ln_modulate", "a FLUX.3 block ran its LayerNorm-modulate and FP8 quantization as one kernel.")
 
 
 @_fp8_per_token_ln_modulate.register_fake
@@ -316,7 +498,43 @@ def _(codes, scales, x, shift, scale, x_text, shift_text, scale_text, eps):
     return None
 
 
+@torch.library.custom_op(
+    "xfuser::fp8_per_token_residual_ln_modulate", mutates_args=("codes", "scales", "h_out", "h_text_out")
+)
+def _fp8_per_token_residual_ln_modulate(
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    h_out: torch.Tensor,
+    h_text_out: Optional[torch.Tensor],
+    h: torch.Tensor,
+    attn: torch.Tensor,
+    ff: torch.Tensor,
+    gate: torch.Tensor,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    h_text: Optional[torch.Tensor],
+    gate_text: Optional[torch.Tensor],
+    shift_text: Optional[torch.Tensor],
+    scale_text: Optional[torch.Tensor],
+    eps: float,
+) -> None:
+    """`residual_ln_modulate_fp8` into the caller's outputs (`empty_residual_outputs`), as an op that torch.compile
+    keeps whole; the text segment's four tensors and its sum, or None."""
+    text = None if h_text is None else (h_text, gate_text, shift_text, scale_text)
+    out = (codes, scales, h_out, h_text_out)
+    residual_ln_modulate_fp8(h, attn, ff, gate, shift, scale, text, eps=eps, out=out)
+    _announce("residual", "a FLUX.3 block added the previous block's residual in its LayerNorm-modulate-FP8 kernel.")
+
+
+@_fp8_per_token_residual_ln_modulate.register_fake
+def _(
+    codes, scales, h_out, h_text_out, h, attn, ff, gate, shift, scale, h_text, gate_text, shift_text, scale_text, eps
+):
+    return None
+
+
 def _stock(x, mod, eps):
+    """A FLUX.3 block's LayerNorm and modulation of its input."""
     shift, scale, _ = torch.chunk(mod, 3, dim=-1)
     return (1 + scale) * torch.nn.functional.layer_norm(x, (x.shape[-1],), None, None, eps) + shift
 
@@ -325,8 +543,22 @@ def _stock_joint(x, mod, x_text, mod_text, eps):
     return torch.cat([_stock(x_text, mod_text, eps), _stock(x, mod, eps)], dim=1)
 
 
+def _stock_residual(h, attn, ff, mod):
+    """`Flux3ModeTransformerBlock.forward`'s gated residual."""
+    _, _, gate = torch.chunk(mod, 3, dim=-1)
+    return h + gate * (attn + ff)
+
+
+def _stock_joint_residual(h, h_text, attn, ff, mod, mod_text):
+    """`Flux3SingleTransformerBlock.forward`'s gated residual: the content rows' sum, then the text rows'."""
+    _, _, gate = torch.chunk(mod, 3, dim=-1)
+    _, _, gate_text = torch.chunk(mod_text, 3, dim=-1)
+    context, content = torch.split(attn + ff, [h_text.shape[1], h.shape[1]], dim=1)
+    return h + gate * content, h_text + gate_text * context
+
+
 # The runner's reduction settings without --inductor_autotune_reductions (base_model's _compile_model): one heuristic
-# configuration per reduction. The probe compiles the stock path under them.
+# configuration per reduction. The probes compile the stock path under them.
 _REDUCTION_SETTINGS = {"test_configs.force_filter_reduction_configs": True, "dynamic_scale_rblock": False}
 
 
@@ -342,39 +574,60 @@ def reduction_settings() -> dict:
     return settings
 
 
-@functools.lru_cache(maxsize=None)
-def _probe(k: int, eps: float, device: torch.device) -> Optional[str]:
-    from torch._inductor import config as inductor_config
+def _compiled(fn, *args):
+    from torch._inductor import config
 
-    from xfuser.model_executor.layers.fp8_per_token_linear import _quantize_rows
+    with config.patch(reduction_settings()):
+        return torch.compile(fn, fullgraph=True, dynamic=False)(*args)
 
+
+def _probe_inputs(k: int, device: torch.device):
+    """Probe rows [1, n, k] (1 % of the channels 20 times larger) and [1, n, 3k] modulations, one row for all."""
     generator = torch.Generator().manual_seed(_PROBE_SEED)
 
     def rows(n):
         r = torch.randn(1, n, k, generator=generator)
-        r[..., : max(1, k // 100)] *= 20.0  # 1 % of the channels 20 times larger
+        r[..., : max(1, k // 100)] *= 20.0
         return r.to(device, torch.bfloat16)
 
     def mod(n):
         return (torch.randn(1, 1, 3 * k, generator=generator) * 0.5).to(device, torch.bfloat16).expand(-1, n, -1)
 
+    return rows, mod
+
+
+def _part(mod, i):
+    """Part ``i`` (shift, scale, gate) of a modulation's [3K] row."""
+    return torch.chunk(mod[0, 0], 3)[i]
+
+
+def _differing(pairs) -> int:
+    """How many elements differ in their bits, summed over (actual, expected) pairs."""
+    count = 0
+    for actual, expected in pairs:
+        bits = {1: torch.uint8, 2: torch.int16, 4: torch.int32}[actual.element_size()]
+        count += int((actual.reshape(-1).view(bits) != expected.reshape(-1).view(bits)).sum())
+    return count
+
+
+@functools.lru_cache(maxsize=None)
+def _probe(k: int, eps: float, device: torch.device) -> Optional[str]:
+    from xfuser.model_executor.layers.fp8_per_token_linear import _quantize_rows
+
+    rows, mod = _probe_inputs(k, device)
     x, x_text = rows(_PROBE_ROWS), rows(_PROBE_TEXT_ROWS)
     m, m_text = mod(_PROBE_ROWS), mod(_PROBE_TEXT_ROWS)
     try:
-        with inductor_config.patch(reduction_settings()):
-            one = torch.compile(_stock, fullgraph=True, dynamic=False)(x, m, eps)
-            two = torch.compile(_stock_joint, fullgraph=True, dynamic=False)(x, m, x_text, m_text, eps)
-        sh, sc, _ = torch.chunk(m[0, 0], 3)
-        sh_t, sc_t, _ = torch.chunk(m_text[0, 0], 3)
+        text = (x_text, _part(m_text, 0), _part(m_text, 1))
         cases = {
-            "one segment": (one, ln_modulate_fp8(x, sh, sc, eps=eps)),
-            "two segments": (two, ln_modulate_fp8(x, sh, sc, (x_text, sh_t, sc_t), eps=eps)),
+            "one segment": (_compiled(_stock, x, m, eps), ln_modulate_fp8(x, _part(m, 0), _part(m, 1), eps=eps)),
+            "two segments": (
+                _compiled(_stock_joint, x, m, x_text, m_text, eps),
+                ln_modulate_fp8(x, _part(m, 0), _part(m, 1), text, eps=eps),
+            ),
         }
-        for name, (stock, (codes, scales)) in cases.items():
-            stock_codes, stock_scales = _quantize_rows()(stock.reshape(-1, k), quant_dtype=FP8_DTYPE)
-            differing = int((codes.view(torch.uint8) != stock_codes.view(torch.uint8)).sum()) + int(
-                (scales.reshape(-1).view(torch.int32) != stock_scales.reshape(-1).view(torch.int32)).sum()
-            )
+        for name, (stock, actual) in cases.items():
+            differing = _differing(zip(actual, _quantize_rows()(stock.reshape(-1, k), quant_dtype=FP8_DTYPE)))
             if differing:
                 return f"it differs from the stock path in {differing} codes and scales of the {name} probe rows"
     except Exception as error:  # noqa: BLE001 - a kernel or compiler that fails here keeps the stock path
@@ -382,10 +635,50 @@ def _probe(k: int, eps: float, device: torch.device) -> Optional[str]:
     return None
 
 
-def probe_reason(k: int, eps: float, device: torch.device) -> Optional[str]:
+@functools.lru_cache(maxsize=None)
+def _residual_probe(k: int, eps: float, device: torch.device) -> Optional[str]:
+    rows, mod = _probe_inputs(k, device)
+    n, t = _PROBE_ROWS, _PROBE_TEXT_ROWS
+    h, h_text, attn, ff = rows(n), rows(t), rows(t + n), rows(t + n)
+    # The residual's modulation (its gate) and the next block's (shift and scale).
+    m, m_text, m_next, m_next_text = mod(n), mod(t), mod(n), mod(t)
+    # A quarter of the rows sum to near zero: h is -(gate * (attn + ff)), rounded to bf16.
+    total = attn.float() + ff.float()
+    h[:, : n // 4] = (-_part(m, 2).float() * total[:, t:])[:, : n // 4].to(torch.bfloat16)
+    h_text[:, : t // 4] = (-_part(m_text, 2).float() * total[:, :t])[:, : t // 4].to(torch.bfloat16)
+    shift, scale = _part(m_next, 0), _part(m_next, 1)
+    try:
+        attn_b, ff_b = attn[:, t:], ff[:, t:]
+        one = _compiled(_stock_residual, h, attn_b, ff_b, m)
+        two, two_text = _compiled(_stock_joint_residual, h, h_text, attn, ff, m, m_text)
+        text = (_part(m_next_text, 0), _part(m_next_text, 1))
+        cases = {
+            "one segment": (
+                residual_ln_modulate_fp8(h, attn_b, ff_b, _part(m, 2), shift, scale, eps=eps)[:3],
+                (*ln_modulate_fp8(one, shift, scale, eps=eps), one),
+            ),
+            "two segments": (
+                residual_ln_modulate_fp8(
+                    h, attn, ff, _part(m, 2), shift, scale, (h_text, _part(m_text, 2), *text), eps=eps
+                ),
+                (*ln_modulate_fp8(two, shift, scale, (two_text, *text), eps=eps), two, two_text),
+            ),
+        }
+        for name, (actual, expected) in cases.items():
+            differing = _differing(zip(actual, expected))
+            if differing:
+                return f"it differs from the stock path in {differing} sums, codes and scales of the {name} probe rows"
+    except Exception as error:  # noqa: BLE001 - a kernel or compiler that fails here keeps the stock path
+        return f"its probe failed ({type(error).__name__}: {str(error)[:200]})"
+    return None
+
+
+def probe_reason(k: int, eps: float, device: torch.device, residual: bool = False) -> Optional[str]:
     """None where the kernel gives the stock path's codes and scales bit for bit on probe rows of width ``k``, one
     and two segments, on ``device``: Inductor's compiled LayerNorm-modulate under the runner's default reduction
-    settings, then AITER's quantization. Else why not. Checked once per width, eps and device."""
+    settings, then AITER's quantization. Else why not. With ``residual``, the residual form instead, against
+    Inductor's compiled gated residual of the FLUX.3 blocks, then the kernel: the sum, codes and scales. Checked
+    once per width, eps and device."""
     reason = k_reason(k)
     if reason is not None:
         return reason
@@ -396,4 +689,4 @@ def probe_reason(k: int, eps: float, device: torch.device) -> Optional[str]:
     device = torch.device(device)
     if device.type != "cuda":
         return "the weights are not on a GPU"
-    return _probe(k, float(eps), device)
+    return (_residual_probe if residual else _probe)(k, float(eps), device)

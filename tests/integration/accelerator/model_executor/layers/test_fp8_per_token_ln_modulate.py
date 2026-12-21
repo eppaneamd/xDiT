@@ -1,4 +1,4 @@
-"""The FLUX.3 blocks' one-kernel LayerNorm-modulate and FP8 quantization against the stock path, bit for bit.
+"""Bit-for-bit tests of the FLUX.3 blocks' one-kernel LayerNorm-modulate and FP8 quantization.
 
 The stock path is Inductor's compiled LayerNorm-modulate under the runner's default reduction settings, then
 AITER's per-token FP8 quantization of its bf16 output, as each per-token FP8 linear runs it.
@@ -59,8 +59,25 @@ def _same_bits(codes, scales, expected_codes, expected_scales):
     )
 
 
+def _bits_equal(actual, expected):
+    bits = {1: torch.uint8, 2: torch.int16, 4: torch.int32}[actual.element_size()]
+    return actual.shape == expected.shape and torch.equal(actual.view(bits), expected.view(bits))
+
+
 def _row(t):
     return t[0, 0]
+
+
+def _count_calls(monkeypatch, calls, module, name):
+    """Replace ``module.name`` by a wrapper that counts its calls in ``calls[name]``."""
+    fn = getattr(module, name)
+    calls[name] = 0
+
+    def counted(*args, **kwargs):
+        calls[name] += 1
+        return fn(*args, **kwargs)
+
+    monkeypatch.setattr(module, name, counted)
 
 
 # Rows per GPU of FLUX.3 klein base at 2048x2048 under Ulysses 4 with an 80-token text window: the image-mode
@@ -239,26 +256,150 @@ def test_a_block_on_the_kernel_gives_the_stock_blocks_bits(quantize, monkeypatch
             _modulation(text_rows, seed=7),
             rotary,
         )
-    calls = {"kernel": 0, "quantize": 0}
-    kernel, quantize_rows = ln_modulate.ln_modulate_fp8, fp8_per_token_linear._quantize_rows
-
-    def counted(name, fn):
-        def call(*a, **kw):
-            calls[name] += 1
-            return fn(*a, **kw)
-
-        return call
-
-    monkeypatch.setattr(ln_modulate, "ln_modulate_fp8", counted("kernel", kernel))
-    monkeypatch.setattr(fp8_per_token_linear, "_quantize_rows", lambda: counted("quantize", quantize_rows()))
+    calls = {}
+    _count_calls(monkeypatch, calls, ln_modulate, "ln_modulate_fp8")
+    _count_calls(monkeypatch, calls, fp8_per_token_linear, "_quantize_rows")
     stock = _compiled(block, *args)
-    assert calls == {"kernel": 0, "quantize": 6}
+    assert calls == {"ln_modulate_fp8": 0, "_quantize_rows": 6}
 
     assert transformer_flux3.use_fp8_input_kernel([block]) == (1, None)
-    calls.update(kernel=0, quantize=0)
+    calls.update(ln_modulate_fp8=0, _quantize_rows=0)
     taken = _compiled(block, *args)
     # The kernel once; the attention's output and down projections quantize their own inputs.
-    assert calls == {"kernel": 1, "quantize": 2}
+    assert calls == {"ln_modulate_fp8": 1, "_quantize_rows": 2}
 
     for expected, actual in zip(torch.utils._pytree.tree_leaves(stock), torch.utils._pytree.tree_leaves(taken)):
-        assert actual.shape == expected.shape and torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+        assert _bits_equal(actual, expected)
+
+
+# The joint blocks of rank 0 and of the other ranks, the image-mode blocks and the text-mode blocks, as above.
+@pytest.mark.parametrize(("text_rows", "rows"), [(80, 4036), (0, 4116), (0, 4096), (0, 80)])
+@torch.no_grad()
+def test_the_residual_form_gives_the_stock_sum_codes_and_scales(quantize, text_rows, rows):
+    """The previous block's gated residual, as Inductor compiles it, then the kernel on the sum; a quarter of the
+    rows sum to near zero."""
+    torch._dynamo.reset()
+    total_rows = text_rows + rows
+    h, h_text = _rows(rows, seed=21), _rows(text_rows, seed=22)
+    attn, ff = _rows(total_rows, seed=23), _rows(total_rows, seed=24)
+    mod, mod_text = _modulation(rows, seed=25), _modulation(text_rows, seed=26)
+    gate, gate_text = torch.chunk(mod, 3, dim=-1)[2], torch.chunk(mod_text, 3, dim=-1)[2]
+    total = attn.float() + ff.float()
+    h[:, : rows // 4] = (-gate.float() * total[:, text_rows:])[:, : rows // 4].to(torch.bfloat16)
+    h_text[:, : text_rows // 4] = (-gate_text.float() * total[:, :text_rows])[:, : text_rows // 4].to(torch.bfloat16)
+    shift, scale, _ = torch.chunk(_modulation(1, seed=27)[0, 0], 3)
+    shift_text, scale_text, _ = torch.chunk(_modulation(1, seed=28)[0, 0], 3)
+
+    with torch._inductor.config.patch(ln_modulate.reduction_settings()):
+        if text_rows:
+            stock = torch.compile(ln_modulate._stock_joint_residual, fullgraph=True, dynamic=False)(
+                h, h_text, attn, ff, mod, mod_text
+            )
+        else:
+            stock = (torch.compile(ln_modulate._stock_residual, fullgraph=True, dynamic=False)(h, attn, ff, mod),)
+    text = (h_text, _row(gate_text), shift_text, scale_text) if text_rows else None
+    codes, scales, h_out, h_text_out = ln_modulate.residual_ln_modulate_fp8(
+        h, attn, ff, _row(gate), shift, scale, text, eps=EPS
+    )
+
+    assert _bits_equal(h_out, stock[0])
+    assert h_text_out is None if not text_rows else _bits_equal(h_text_out, stock[1])
+    stock_text = (stock[1], shift_text, scale_text) if text_rows else None
+    expected_codes, expected_scales = ln_modulate.ln_modulate_fp8(stock[0], shift, scale, stock_text, eps=EPS)
+    assert _same_bits(codes, scales, expected_codes, expected_scales)
+
+
+@torch.no_grad()
+def test_the_residual_probe_passes_here_and_fails_a_sum_one_bit_off(quantize, monkeypatch):
+    ln_modulate._residual_probe.cache_clear()
+    assert ln_modulate.probe_reason(K, EPS, torch.device("cuda"), residual=True) is None
+
+    kernel = ln_modulate.residual_ln_modulate_fp8
+
+    def one_bit_off(*args, **kwargs):
+        codes, scales, h_out, h_text_out = kernel(*args, **kwargs)
+        h_out.view(torch.int16)[0, 7, 11] ^= 1
+        return codes, scales, h_out, h_text_out
+
+    monkeypatch.setattr(ln_modulate, "residual_ln_modulate_fp8", one_bit_off)
+    ln_modulate._residual_probe.cache_clear()
+    reason = ln_modulate.probe_reason(K, EPS, torch.device("cuda"), residual=True)
+    ln_modulate._residual_probe.cache_clear()
+    assert reason == "it differs from the stock path in 1 sums, codes and scales of the one segment probe rows"
+
+
+@pytest.mark.parametrize(
+    ("cls", "text_rows", "rows"), [(Flux3ModeTransformerBlock, 0, 4096), (Flux3SingleTransformerBlock, 80, 4036)]
+)
+@torch.no_grad()
+def test_three_blocks_deferring_a_residual_give_the_stock_blocks_bits(quantize, monkeypatch, cls, text_rows, rows):
+    """Three blocks, each compiled on its own as the runner compiles them; the middle one hands its residual to the
+    last, whose kernel forms the sum."""
+    monkeypatch.setattr(transformer_flux3, "attention", _sdpa)
+    blocks = torch.nn.ModuleList([_block(cls, seed=rows + i) for i in range(3)])
+    rotary = _rotary(text_rows + rows, seed=3)
+    mod, mod_text = _modulation(rows, seed=5), _modulation(text_rows, seed=7)
+
+    def run():
+        torch._dynamo.reset()
+        compiled = [torch.compile(block, fullgraph=True) for block in blocks]
+        hidden, text = _rows(rows, seed=4), _rows(text_rows, seed=6)
+        with torch._inductor.config.patch(ln_modulate.reduction_settings()):
+            for block in compiled:
+                if cls is Flux3ModeTransformerBlock:
+                    hidden = block(hidden, mod, rotary)
+                else:
+                    text, hidden = block(hidden, text, mod, mod_text, rotary)
+        return hidden if cls is Flux3ModeTransformerBlock else (text, hidden)
+
+    stock = run()
+    assert transformer_flux3.use_fp8_input_kernel(blocks) == (3, None)
+    calls = {}
+    _count_calls(monkeypatch, calls, ln_modulate, "ln_modulate_fp8")
+    _count_calls(monkeypatch, calls, ln_modulate, "residual_ln_modulate_fp8")
+    blocks[1]._xfuser_defers_residual = True
+    taken = run()
+
+    assert calls == {"ln_modulate_fp8": 2, "residual_ln_modulate_fp8": 1}
+    for expected, actual in zip(torch.utils._pytree.tree_leaves(stock), torch.utils._pytree.tree_leaves(taken)):
+        assert _bits_equal(actual, expected)
+
+
+@torch.no_grad()
+def test_a_block_summing_a_shards_residual_gives_the_stock_blocks_bits_and_alignment(quantize, monkeypatch):
+    """Two image-mode blocks on a shard of a longer sequence, as in the shard test above: the first hands its
+    residual to the second, whose kernel forms the sum of the shard's rows. Both calls (80 rows, then the shard) give
+    the stock blocks' bits, and Inductor's generated code assumes as many buffers unaligned as the stock blocks'."""
+    monkeypatch.setattr(transformer_flux3, "attention", _sdpa)
+    blocks = torch.nn.ModuleList([_block(Flux3ModeTransformerBlock, seed=20 + i) for i in range(2)])
+    shard = _rows(2 * 4096, seed=8)[:, 4096:]
+
+    def run():
+        torch._dynamo.reset()
+        compiled = [torch.compile(block, fullgraph=True) for block in blocks]
+
+        def calls():
+            outputs = []
+            for hidden in (_rows(80, seed=9), shard):
+                mod, rotary = _modulation(hidden.shape[1], seed=5), _rotary(hidden.shape[1], seed=3)
+                for block in compiled:
+                    hidden = block(hidden, mod, rotary)
+                outputs.append(hidden)
+            return outputs
+
+        with torch._inductor.config.patch({**ln_modulate.reduction_settings(), "fx_graph_cache": False}):
+            out, code = run_and_get_code(calls)
+        return out, sum(c.count("is assumed to be not aligned") for c in code)
+
+    stock, stock_unaligned = run()
+    assert transformer_flux3.use_fp8_input_kernel(blocks) == (2, None)
+    calls = {}
+    _count_calls(monkeypatch, calls, ln_modulate, "ln_modulate_fp8")
+    _count_calls(monkeypatch, calls, ln_modulate, "residual_ln_modulate_fp8")
+    blocks[0]._xfuser_defers_residual = True
+    taken, taken_unaligned = run()
+
+    assert calls == {"ln_modulate_fp8": 2, "residual_ln_modulate_fp8": 2}
+    for expected, actual in zip(stock, taken):
+        assert _bits_equal(actual, expected)
+    assert taken_unaligned == stock_unaligned

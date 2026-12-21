@@ -14,6 +14,9 @@ import pytest
 import torch
 from torch import nn
 
+# The real check, kept before the fixture replaces it.
+_is_compiling = torch.compiler.is_compiling
+
 transformer_flux3 = pytest.importorskip("xfuser.model_executor.models.transformers.transformer_flux3")
 
 from xfuser.model_executor.layers import fp8_per_token_linear, fp8_per_token_ln_modulate  # noqa: E402
@@ -21,8 +24,8 @@ from xfuser.model_executor.layers import fp8_per_token_linear, fp8_per_token_ln_
 TINY = {
     "in_channels": 8,
     "cond_in_channels": 8,
-    "num_layers": 2,
-    "num_single_layers": 2,
+    "num_layers": 3,
+    "num_single_layers": 3,
     "attention_head_dim": 16,
     "num_attention_heads": 2,
     "joint_attention_dim": 12,
@@ -39,15 +42,15 @@ def _ids(height, width):
     return torch.stack(grid, dim=-1).reshape(-1, 4).float()
 
 
-def _inputs():
+def _inputs(text_len=TEXT_LEN):
     generator = torch.Generator().manual_seed(0)
     image_len = IMAGE_GRID[0] * IMAGE_GRID[1]
     return {
         "hidden_states": torch.randn(1, image_len, 8, generator=generator, dtype=torch.bfloat16),
-        "encoder_hidden_states": torch.randn(1, TEXT_LEN, 12, generator=generator, dtype=torch.bfloat16),
+        "encoder_hidden_states": torch.randn(1, text_len, 12, generator=generator, dtype=torch.bfloat16),
         "timestep": torch.tensor([0.7], dtype=torch.bfloat16),
         "img_ids": _ids(*IMAGE_GRID),
-        "txt_ids": torch.stack([torch.zeros(TEXT_LEN)] * 3 + [torch.arange(TEXT_LEN).float()], dim=-1),
+        "txt_ids": torch.stack([torch.zeros(text_len)] * 3 + [torch.arange(text_len).float()], dim=-1),
     }
 
 
@@ -78,6 +81,25 @@ def _kernel(x, shift, scale, text=None, *, eps, out=None):
     return out
 
 
+def _residual_kernel(h, attn, ff, gate, shift, scale, text=None, *, eps, out=None):
+    """The blocks' eager gated residual of each segment, text first, then `_kernel` of the sums; written into
+    ``out`` when given, as the kernel writes."""
+    t = 0 if text is None else text[0].shape[1]
+    total = attn + ff
+    h_out = h + gate * total[:, t:]
+    if text is None:
+        result = (*_kernel(h_out, shift, scale, eps=eps), h_out, None)
+    else:
+        h_text_out = text[0] + text[1] * total[:, :t]
+        result = (*_kernel(h_out, shift, scale, (h_text_out, text[2], text[3]), eps=eps), h_out, h_text_out)
+    if out is None:
+        return result
+    for target, value in zip(out, result):
+        if target is not None:
+            target.copy_(value)
+    return out
+
+
 def _per_token(linear):
     """``linear`` as a per-token FP8 linear holding host tensors."""
     layer = fp8_per_token_linear.xFuserFP8PerTokenLinear(
@@ -97,11 +119,15 @@ def _usp(query, key, value, **kwargs):
 def flux3(monkeypatch):
     """A tiny FLUX.3 transformer on one rank whose block linears are per-token FP8, with AITER and the kernel
     replaced; ``calls`` counts the kernel's and the stock quantization's calls."""
-    calls = {"kernel": 0, "quantize": 0}
+    calls = {"kernel": 0, "residual": 0, "quantize": 0}
 
     def kernel(*args, **kwargs):
         calls["kernel"] += 1
         return _kernel(*args, **kwargs)
+
+    def residual_kernel(*args, **kwargs):
+        calls["residual"] += 1
+        return _residual_kernel(*args, **kwargs)
 
     def quantize(*args, **kwargs):
         calls["quantize"] += 1
@@ -116,7 +142,8 @@ def flux3(monkeypatch):
     monkeypatch.setattr(fp8_per_token_linear, "_quantize_rows", lambda: quantize)
     monkeypatch.setattr(fp8_per_token_linear, "_gemm", _gemm)
     monkeypatch.setattr(fp8_per_token_ln_modulate, "ln_modulate_fp8", kernel)
-    monkeypatch.setattr(fp8_per_token_ln_modulate, "probe_reason", lambda k, eps, device: None)
+    monkeypatch.setattr(fp8_per_token_ln_modulate, "residual_ln_modulate_fp8", residual_kernel)
+    monkeypatch.setattr(fp8_per_token_ln_modulate, "probe_reason", lambda k, eps, device, residual=False: None)
     # The blocks take the kernel only while torch.compile traces them; here they run eagerly as if traced.
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
 
@@ -142,16 +169,104 @@ def test_blocks_on_the_kernel_give_the_stock_blocks_output(flux3):
     blocks = _blocks(taken)
 
     expected = wrapper(**_inputs()).sample
-    # 6 blocks run (the reference-image mode's 2 do not), each quantizing for its 6 projections.
-    assert calls == {"kernel": 0, "quantize": 6 * 6}
+    # 9 blocks run (the reference-image mode's 3 do not), each quantizing for its 6 projections.
+    assert calls == {"kernel": 0, "residual": 0, "quantize": 6 * 9}
 
-    assert transformer_flux3.use_fp8_input_kernel(blocks) == (8, None)
+    assert transformer_flux3.use_fp8_input_kernel(blocks) == (12, None)
     calls.update(kernel=0, quantize=0)
     actual = taken(**_inputs()).sample
 
     # One kernel per block; the attention's output and down projections quantize their own inputs.
-    assert calls == {"kernel": 6, "quantize": 2 * 6}
+    assert calls == {"kernel": 9, "residual": 0, "quantize": 2 * 9}
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@torch.no_grad()
+def test_deferred_residuals_give_the_stock_blocks_output(flux3):
+    wrapper, calls = flux3
+    taken = copy.deepcopy(wrapper)
+    expected = wrapper(**_inputs()).sample
+    assert transformer_flux3.use_fp8_input_kernel(_blocks(taken)) == (12, None)
+
+    # In each list of 3, the middle block hands its residual to the last.
+    assert transformer_flux3.defer_residuals(taken) == (4, None)
+    deferring = [getattr(block, "_xfuser_defers_residual", False) for block in _blocks(taken)]
+    assert deferring == [False, True, False] * 4
+    calls.update(kernel=0, quantize=0)
+    actual = taken(**_inputs()).sample
+
+    assert calls == {"kernel": 6, "residual": 3, "quantize": 2 * 9}
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@torch.no_grad()
+def test_deferring_blocks_compiled_one_by_one_stay_compiled_over_two_text_lengths(flux3, monkeypatch):
+    """Each block compiled on its own, as the runner compiles them, and called with text of 5 tokens, then 3, twice:
+    every block call takes the kernel, none runs eagerly. Sequential CFG calls the blocks with two text lengths in turn
+    when the prompt's and the negative prompt's text windows differ. FLUX.3 pads each window to a multiple of 80 tokens,
+    so with the default empty negative prompt, they differ only for a prompt over 80 tokens with its chat template."""
+    wrapper, calls = flux3
+    monkeypatch.setattr(torch.compiler, "is_compiling", _is_compiling)
+    # Four blocks a list, so that a list holds every role: forming, taking and deferring, taking only.
+    for blocks in transformer_flux3.flux3_block_lists(wrapper):
+        blocks.append(copy.deepcopy(blocks[0]))
+    assert transformer_flux3.use_fp8_input_kernel(_blocks(wrapper)) == (16, None)
+    assert transformer_flux3.defer_residuals(wrapper) == (8, None)
+    for blocks in transformer_flux3.flux3_block_lists(wrapper):
+        for i, block in enumerate(blocks):
+            blocks[i] = torch.compile(block, backend="eager")
+
+    torch._dynamo.reset()
+    try:
+        served = []
+        for text_len in (5, 3, 5, 3):
+            calls.update(kernel=0, residual=0)
+            wrapper(**_inputs(text_len))
+            wrapper.release_step_constants()
+            served.append(calls["kernel"] + calls["residual"])
+    finally:
+        torch._dynamo.reset()
+
+    # 12 blocks run a call (the reference-image mode's 4 do not), each on the kernel.
+    assert served == [12, 12, 12, 12]
+
+
+@pytest.mark.parametrize(
+    ("stock", "probe", "result", "deferring"),
+    [
+        ([], None, (2, None), [False, True, True, False]),
+        ([2], None, (0, None), [False, False, False, False]),
+        ([0], None, (2, None), [False, True, True, False]),
+        ([3], None, (1, None), [False, True, False, False]),
+        ([], "it differs", (0, "2: it differs"), [False, False, False, False]),
+    ],
+    ids=["all-on-the-kernel", "a-middle-block-stock", "first-block-stock", "last-block-stock", "probe-fails"],
+)
+def test_only_a_block_between_two_on_the_kernel_defers(flux3, monkeypatch, stock, probe, result, deferring):
+    """In a list of 4 joint blocks, ``stock`` keep their own forward. A list's first block takes its input from the
+    stage, so it never defers; nor does a block whose next one is not on the kernel."""
+    wrapper, _ = flux3
+    blocks = wrapper.single_transformer_blocks
+    blocks.append(copy.deepcopy(blocks[0]))
+    transformer_flux3.use_fp8_input_kernel([block for i, block in enumerate(blocks) if i not in stock])
+    if probe is not None:
+        monkeypatch.setattr(fp8_per_token_ln_modulate, "probe_reason", lambda k, eps, device, residual=False: probe)
+
+    assert transformer_flux3.defer_residuals(wrapper) == result
+    assert [getattr(block, "_xfuser_defers_residual", False) for block in blocks] == deferring
+
+
+def test_blocks_of_another_class_defer_nothing(flux3):
+    """FSDP2's fully_shard swaps each block's class for a subclass of its own, whose blocks use_fp8_input_kernel
+    refuses: none of them is on the kernel, so none defers."""
+    wrapper, _ = flux3
+    blocks = wrapper.single_transformer_blocks
+    for block in blocks:
+        block.__class__ = type(f"FSDP{type(block).__name__}", (type(block),), {})
+    assert transformer_flux3.use_fp8_input_kernel(list(blocks)) == (0, "3: not a FLUX.3 block with diffusers' forward")
+
+    assert transformer_flux3.defer_residuals(wrapper) == (0, None)
+    assert not any(hasattr(block, "_xfuser_defers_residual") for block in blocks)
 
 
 def _set_hook(block):
@@ -235,3 +350,34 @@ def test_a_call_the_kernel_cannot_serve_runs_the_stock_forward_and_warns_once(fl
     assert [record.getMessage() for record in records] == [
         f"A FLUX.3 block call keeps its own LayerNorm-modulate and FP8 quantizations ({reason})."
     ]
+
+
+@pytest.mark.parametrize("stage", ["image", "joint"])
+@torch.no_grad()
+def test_a_block_that_cannot_take_a_deferred_residual_adds_it_as_the_stock_block(flux3, monkeypatch, stage):
+    """The next block's call runs eagerly: it adds the residual as the stock block would, then runs its own forward."""
+    wrapper, calls = flux3
+    blocks = wrapper.mode_blocks["image"] if stage == "image" else wrapper.single_transformer_blocks
+    first, second = blocks[1], blocks[2]
+    stock_first, stock_second = copy.deepcopy(first), copy.deepcopy(second)
+    assert transformer_flux3.use_fp8_input_kernel([first, second]) == (2, None)
+    first._xfuser_defers_residual = True
+    rows, mod, rotary = _block_args(first)
+    if stage == "image":
+        args = (rows, mod, rotary)
+    else:
+        args = (rows[:, 1:], rows[:, :1], mod[:, 1:], mod[:, :1], (rotary[0], rotary[1]))
+
+    deferred = first(*args)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
+    if stage == "image":
+        assert isinstance(deferred, tuple) and len(deferred) == 4
+        actual, expected = second(deferred, *args[1:]), stock_second(stock_first(*args), *args[1:])
+    else:
+        assert deferred[0] == () and len(deferred[1]) == 6
+        actual = second(deferred[1], deferred[0], *args[2:])
+        expected = stock_second(*reversed(stock_first(*args)), *args[2:])
+
+    assert calls["residual"] == 0
+    for a, e in zip(torch.utils._pytree.tree_leaves(actual), torch.utils._pytree.tree_leaves(expected)):
+        assert torch.equal(a, e)

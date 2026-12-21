@@ -1,4 +1,5 @@
 import functools
+import types
 from typing import Any, Dict, Optional, Tuple, Union
 
 import torch
@@ -212,6 +213,10 @@ def flux3_attn_modules(transformer) -> list[torch.nn.Module]:
 # On per-token FP8 linears, the Q, K, V and gate-up projections of a block each quantize the block's
 # LayerNorm-modulate output themselves. A block that `use_fp8_input_kernel` set up computes that output's
 # FP8 codes and row scales once (fp8_per_token_ln_modulate) and hands them to the four GEMMs.
+#
+# With XFUSER_FLUX3_RESIDUAL_LN_MOD_FP8, a block that `defer_residuals` set up also returns its input, outputs
+# and modulation in place of its gated residual sum, and the next block's kernel forms the sum. The stages'
+# loops hand that tuple on as they hand on the hidden states.
 
 _fp8_input_warned = set()
 
@@ -294,52 +299,117 @@ def _attention_and_feed_forward_fp8(block, codes, scales, leading_shape, image_r
     return attn_output, ff_output
 
 
+def _residual_ln_modulate_fp8(block, h, attn, ff, mod, shift, scale, text=None):
+    """The kernel's residual form: the previous block's gated residual sum of ``h``, its attention and feed-forward
+    outputs and its modulation ``mod``, then that sum's FP8 codes and scales under this block's ``shift`` and
+    ``scale``. ``text``: (rows, modulation, shift, scale) of the text segment. Returns (codes, scales, the sum, the
+    text rows' sum or None). The graph allocates them, as `_ln_modulate_fp8` does its outputs."""
+    gate = torch.chunk(mod, 3, dim=-1)[2]
+    if text is None:
+        h_text, text_args = None, (None, None, None, None)
+    else:
+        h_text, mod_text, shift_text, scale_text = text
+        gate_text = torch.chunk(mod_text, 3, dim=-1)[2]
+        text_args = (h_text, gate_text[0, 0], shift_text[0, 0], scale_text[0, 0])
+    out = fp8_per_token_ln_modulate.empty_residual_outputs(h, h_text)
+    torch.ops.xfuser.fp8_per_token_residual_ln_modulate(
+        *out, h, attn, ff, gate[0, 0], shift[0, 0], scale[0, 0], *text_args, block.norm.eps
+    )
+    return out
+
+
+def _mode_residual(h, attn_output, ff_output, temb_mod):
+    """`Flux3ModeTransformerBlock.forward`'s gated residual."""
+    _, _, mod_gate = torch.chunk(temb_mod, 3, dim=-1)
+    return h + mod_gate * (attn_output + ff_output)
+
+
+def _single_residual(h, h_text, attn_output, ff_output, temb_mod, temb_mod_context):
+    """`Flux3SingleTransformerBlock.forward`'s gated residual: (text rows, content rows)."""
+    _, _, mod_gate = torch.chunk(temb_mod, 3, dim=-1)
+    _, _, c_mod_gate = torch.chunk(temb_mod_context, 3, dim=-1)
+    context_output, content_output = torch.split(attn_output + ff_output, [h_text.shape[1], h.shape[1]], dim=1)
+    return h_text + c_mod_gate * context_output, h + mod_gate * content_output
+
+
 def _mode_block_forward_fp8_input(
     self,
-    hidden_states: torch.Tensor,
+    hidden_states: Union[torch.Tensor, Tuple[torch.Tensor, ...]],
     temb_mod: torch.Tensor,
     image_rotary_emb: Tuple[torch.Tensor, torch.Tensor],
-) -> torch.Tensor:
-    """`Flux3ModeTransformerBlock.forward`, its Q/K/V and gate-up GEMMs on the FP8 input from one kernel."""
-    reason = _fp8_input_call_reason(self, [(hidden_states, temb_mod)])
+) -> Union[torch.Tensor, Tuple[torch.Tensor, ...]]:
+    """`Flux3ModeTransformerBlock.forward`, its Q/K/V and gate-up GEMMs on the FP8 input from one kernel.
+
+    ``hidden_states`` may be the previous block's deferred residual, (h, attn_output, ff_output, temb_mod), whose sum
+    the kernel forms first. A block `defer_residuals` set up returns its own in place of the sum."""
+    deferred = hidden_states if isinstance(hidden_states, tuple) else None
+    reason = _fp8_input_call_reason(self, [(hidden_states if deferred is None else deferred[0], temb_mod)])
     if reason is not None:
         _warn_fp8_input_stock(reason)
+        if deferred is not None:
+            hidden_states = _mode_residual(*deferred)
         return Flux3ModeTransformerBlock.forward(self, hidden_states, temb_mod, image_rotary_emb)
     mod_shift, mod_scale, mod_gate = torch.chunk(temb_mod, 3, dim=-1)
 
-    codes, scales = _ln_modulate_fp8(self, (hidden_states, mod_shift, mod_scale))
+    if deferred is None:
+        codes, scales = _ln_modulate_fp8(self, (hidden_states, mod_shift, mod_scale))
+    else:
+        codes, scales, hidden_states, _ = _residual_ln_modulate_fp8(self, *deferred, mod_shift, mod_scale)
     attn_output, ff_output = _attention_and_feed_forward_fp8(
         self, codes, scales, hidden_states.shape[:-1], image_rotary_emb
     )
 
+    if getattr(self, "_xfuser_defers_residual", False):
+        return hidden_states, attn_output, ff_output, temb_mod
     return hidden_states + mod_gate * (attn_output + ff_output)
 
 
 def _single_block_forward_fp8_input(
     self,
-    hidden_states: torch.Tensor,
-    encoder_hidden_states: torch.Tensor,
+    hidden_states: Union[torch.Tensor, Tuple[torch.Tensor, ...]],
+    encoder_hidden_states: Union[torch.Tensor, Tuple[()]],
     temb_mod: torch.Tensor,
     temb_mod_context: torch.Tensor,
     image_rotary_emb: Tuple[torch.Tensor, torch.Tensor],
-) -> Tuple[torch.Tensor, torch.Tensor]:
+) -> Tuple[Union[torch.Tensor, Tuple[()]], Union[torch.Tensor, Tuple[torch.Tensor, ...]]]:
     """`Flux3SingleTransformerBlock.forward`, its Q/K/V and gate-up GEMMs on the FP8 input from one kernel: text
-    rows and content rows, each segment with its own modulation, in one launch."""
+    rows and content rows, each segment with its own modulation, in one launch.
+
+    ``hidden_states`` may be the previous block's deferred residual, (h, h_text, attn_output, ff_output, temb_mod,
+    temb_mod_context) with () as ``encoder_hidden_states``, whose sums the kernel forms first. A block
+    `defer_residuals` set up returns () and its own in place of the sums."""
+    deferred = hidden_states if isinstance(hidden_states, tuple) else None
+    if deferred is not None:
+        hidden_states, encoder_hidden_states = deferred[:2]
     has_text = encoder_hidden_states.shape[1] > 0
     segments = [(encoder_hidden_states, temb_mod_context)] if has_text else []
     reason = _fp8_input_call_reason(self, [*segments, (hidden_states, temb_mod)])
     if reason is not None:
         _warn_fp8_input_stock(reason)
+        if deferred is not None:
+            encoder_hidden_states, hidden_states = _single_residual(*deferred)
         return Flux3SingleTransformerBlock.forward(
             self, hidden_states, encoder_hidden_states, temb_mod, temb_mod_context, image_rotary_emb
         )
     mod_shift, mod_scale, mod_gate = torch.chunk(temb_mod, 3, dim=-1)
     c_mod_shift, c_mod_scale, c_mod_gate = torch.chunk(temb_mod_context, 3, dim=-1)
 
-    text = (encoder_hidden_states, c_mod_shift, c_mod_scale) if has_text else None
-    codes, scales = _ln_modulate_fp8(self, (hidden_states, mod_shift, mod_scale), text)
+    if deferred is None:
+        text = (encoder_hidden_states, c_mod_shift, c_mod_scale) if has_text else None
+        codes, scales = _ln_modulate_fp8(self, (hidden_states, mod_shift, mod_scale), text)
+    else:
+        h, h_text, attn_previous, ff_previous, mod_previous, c_mod_previous = deferred
+        text = (h_text, c_mod_previous, c_mod_shift, c_mod_scale) if has_text else None
+        codes, scales, hidden_states, text_sum = _residual_ln_modulate_fp8(
+            self, h, attn_previous, ff_previous, mod_previous, mod_shift, mod_scale, text
+        )
+        # Without text rows, the text rows' sum is h_text itself, empty.
+        encoder_hidden_states = text_sum if has_text else h_text
     rows = encoder_hidden_states.shape[1] + hidden_states.shape[1]
     attn_output, ff_output = _attention_and_feed_forward_fp8(self, codes, scales, (1, rows), image_rotary_emb)
+
+    if getattr(self, "_xfuser_defers_residual", False):
+        return (), (hidden_states, encoder_hidden_states, attn_output, ff_output, temb_mod, temb_mod_context)
     output = attn_output + ff_output
 
     context_output, content_output = torch.split(
@@ -406,6 +476,64 @@ def use_fp8_input_kernel(blocks) -> tuple[int, Optional[str]]:
         block.forward = _FP8_INPUT_FORWARDS[type(block)].__get__(block, type(block))
         taken += 1
     return taken, "; ".join(f"{n}: {reason}" for reason, n in reasons.items()) or None
+
+
+# Dynamo keeps one cache of compiled variants per code object, shared by every block bound to that code, and runs a
+# call eagerly once the cache holds recompile_limit variants (pipefusion_recompile_limit). Whether a call receives a
+# deferred residual and whether its block defers are guarded, so each such role binds a copy of the forward with a
+# code object of its own: each cache then holds no more variants than diffusers' forward's.
+_ROLE_FORWARDS = {}
+
+
+def _role_forward(cls, takes_residual: bool, defers: bool):
+    """The FP8-input forward of ``cls`` for blocks that take a deferred residual or defer theirs, or both."""
+    key = (cls, takes_residual, defers)
+    if key not in _ROLE_FORWARDS:
+        forward = _FP8_INPUT_FORWARDS[cls]
+        name = f"{forward.__name__}_{'takes' if takes_residual else 'forms'}_{'defers' if defers else 'adds'}"
+        code = forward.__code__.replace(co_name=name, co_qualname=name)
+        _ROLE_FORWARDS[key] = types.FunctionType(code, forward.__globals__, name, forward.__defaults__)
+    return _ROLE_FORWARDS[key]
+
+
+def _on_fp8_input_kernel(block) -> bool:
+    func = getattr(vars(block).get("forward"), "__func__", None)
+    if func is None:
+        return False
+    cls = type(block)
+    return func is _FP8_INPUT_FORWARDS.get(cls) or any(f is func for (c, *_), f in _ROLE_FORWARDS.items() if c is cls)
+
+
+def defer_residuals(transformer) -> tuple[int, Optional[str]]:
+    """In each FLUX.3 block list, have each block that `use_fp8_input_kernel` set up, but the list's first, defer
+    its gated residual to the next block where that one is set up too: it returns its input, outputs and modulation,
+    and the next block's kernel forms the sum (fp8_per_token_ln_modulate.residual_ln_modulate_fp8). The lists' loops
+    are unchanged; each list's last block returns its sum. The residual form is first checked once per width, eps
+    and device (`fp8_per_token_ln_modulate.probe_reason`): its sums against Inductor's compiled gated residual, its
+    codes and scales against the first kernel's on those sums. Returns how many blocks defer theirs, and why the
+    others in that position do not (None when all do)."""
+    reasons, deferring = {}, 0
+    for blocks in flux3_block_lists(transformer):
+        for block, next_block in zip(blocks[1:-1], blocks[2:]):
+            if not (_on_fp8_input_kernel(block) and _on_fp8_input_kernel(next_block)):
+                continue
+            weight = block.attn.to_q.weight_fp8
+            reason = fp8_per_token_ln_modulate.probe_reason(
+                block.norm.normalized_shape[0], block.norm.eps, weight.device, residual=True
+            )
+            if reason is not None:
+                reasons[reason] = reasons.get(reason, 0) + 1
+                continue
+            block._xfuser_defers_residual = True
+            deferring += 1
+        for previous, block in zip(blocks[:-1], blocks[1:]):
+            takes, defers = (
+                getattr(previous, "_xfuser_defers_residual", False),
+                getattr(block, "_xfuser_defers_residual", False),
+            )
+            if takes or defers:
+                block.forward = _role_forward(type(block), takes, defers).__get__(block, type(block))
+    return deferring, "; ".join(f"{n}: {reason}" for reason, n in reasons.items()) or None
 
 
 class xFuserFlux3Transformer2DWrapper(Flux3Transformer2DModel):

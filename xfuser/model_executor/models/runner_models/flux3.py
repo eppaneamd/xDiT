@@ -163,6 +163,8 @@ class _Flux3Model(xFuserModel):
         self._expose_transformer_signature()
         if fp8_per_token_ln_modulate.requested():
             self._use_fp8_input_kernel()
+        if fp8_per_token_ln_modulate.requested(fp8_per_token_ln_modulate.RESIDUAL_GATE):
+            self._defer_residuals()
 
     def _use_fp8_input_kernel(self) -> None:
         """XFUSER_FLUX3_LN_MOD_FP8=1: the blocks on per-token FP8 linears LayerNorm-modulate and quantize their
@@ -194,6 +196,26 @@ class _Flux3Model(xFuserModel):
             log(message + ".", log_from_all_processes=True)
         else:
             logger.warning(f"{message}; {fp8_per_token_ln_modulate.GATE} is set, but the others keep theirs: {reason}.")
+
+    def _defer_residuals(self) -> None:
+        """XFUSER_FLUX3_RESIDUAL_LN_MOD_FP8=1: within each block list, a block on the FP8 input kernel hands its
+        gated residual to the next block's kernel, which forms the sum (transformer_flux3.defer_residuals). Not under
+        --cache_method: the step cache reads the blocks' outputs as tensors, and a deferring block returns a tuple."""
+        from xfuser.model_executor.models.transformers.transformer_flux3 import defer_residuals
+
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        gate = fp8_per_token_ln_modulate.RESIDUAL_GATE
+        if not fp8_per_token_ln_modulate.requested():
+            deferring, reason = 0, f"it needs {fp8_per_token_ln_modulate.GATE}=1"
+        elif self.config.cache_method:
+            deferring, reason = 0, f"--cache_method {self.config.cache_method} is set"
+        else:
+            deferring, reason = defer_residuals(self.pipe.transformer)
+        message = f"rank {rank}: transformer: {deferring} blocks hand their gated residual to the next block's kernel"
+        if reason is None:
+            log(message + ".", log_from_all_processes=True)
+        else:
+            logger.warning(f"{message}; {gate} is set, but the others add their own: {reason}.")
 
     def _expose_transformer_signature(self) -> None:
         """Show the denoise step the transformer's real forward parameters.

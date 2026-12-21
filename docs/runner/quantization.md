@@ -70,6 +70,12 @@ gate-up GEMMs take its FP8 codes, which each of them computed before.
   that flag, the runner logs a warning and the blocks keep their forward.
 - Eager calls keep the stock path.
 
+With `XFUSER_FLUX3_RESIDUAL_LN_MOD_FP8=1` as well, each block of a stage
+between the first and the last hands its gated residual to the next block's
+kernel. That kernel forms the sum as the compiled stock block does and writes
+it as its block's input. It needs `XFUSER_FLUX3_LN_MOD_FP8=1`. Under
+`--cache_method` the runner logs a warning and the blocks add their own.
+
 ## Examples
 
 FP8 on RDNA 4, including the supported FLUX text encoder:

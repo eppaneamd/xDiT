@@ -391,3 +391,59 @@ def test_the_fp8_input_kernel_is_set_up_only_under_torch_compile_without_offload
 
     assert seen == ([blocks] if taken else [])
     assert (logged if taken else [record.getMessage() for record in records]) == [message]
+
+
+@pytest.mark.parametrize(
+    ("ln_mod_gate", "cache_method", "message"),
+    [
+        ("1", None, "rank 0: transformer: 2 blocks hand their gated residual to the next block's kernel."),
+        (
+            "1",
+            "dbcache",
+            "rank 0: transformer: 0 blocks hand their gated residual to the next block's kernel; "
+            "XFUSER_FLUX3_RESIDUAL_LN_MOD_FP8 is set, but the others add their own: --cache_method dbcache is set.",
+        ),
+        (
+            None,
+            None,
+            "rank 0: transformer: 0 blocks hand their gated residual to the next block's kernel; "
+            "XFUSER_FLUX3_RESIDUAL_LN_MOD_FP8 is set, but the others add their own: it needs "
+            "XFUSER_FLUX3_LN_MOD_FP8=1.",
+        ),
+    ],
+    ids=["set-up", "step-cache", "no-fp8-input-kernel"],
+)
+def test_deferred_residuals_need_the_fp8_input_kernel_and_no_step_cache(
+    build_flux3, monkeypatch, ln_mod_gate, cache_method, message
+):
+    """XFUSER_FLUX3_RESIDUAL_LN_MOD_FP8=1: a deferring block returns a tuple, which the step cache would read as a
+    block's output tensor, so under --cache_method every block adds its own residual, with a warning."""
+    import logging
+
+    from xfuser.core.utils import runner_utils
+    from xfuser.model_executor.models.runner_models import flux3
+    from xfuser.model_executor.models.transformers import transformer_flux3
+
+    if ln_mod_gate is None:
+        monkeypatch.delenv("XFUSER_FLUX3_LN_MOD_FP8", raising=False)
+    else:
+        monkeypatch.setenv("XFUSER_FLUX3_LN_MOD_FP8", ln_mod_gate)
+    model = build_flux3("FLUX.3-image-klein-base")
+    monkeypatch.setattr(model.config, "cache_method", cache_method)
+    model.pipe = _flux3_pipe([object() for _ in range(3)])
+    seen = []
+    monkeypatch.setattr(transformer_flux3, "defer_residuals", lambda t: seen.append(t) or (2, None))
+    logged = []
+    monkeypatch.setattr(flux3, "log", lambda text, **kwargs: logged.append(text))
+    records = []
+    handler = logging.Handler(level=logging.WARNING)
+    handler.emit = records.append
+    runner_utils.logger.addHandler(handler)
+    try:
+        model._defer_residuals()
+    finally:
+        runner_utils.logger.removeHandler(handler)
+
+    set_up = ln_mod_gate is not None and cache_method is None
+    assert seen == ([model.pipe.transformer] if set_up else [])
+    assert (logged if set_up else [record.getMessage() for record in records]) == [message]
