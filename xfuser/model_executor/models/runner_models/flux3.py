@@ -13,9 +13,10 @@ from xfuser.core.spectral_progressive_diffusion.hooks import (
     current_grid_metadata,
     patch_token_cells,
 )
-from xfuser.core.utils.runner_utils import log, resize_and_crop_image
+from xfuser.core.utils.runner_utils import log, logger, resize_and_crop_image
 from xfuser.envs import PACKAGES_CHECKER
 from xfuser.model_executor.cache.presets import CacheDitAdapterConfig, DBCachePreset, DBCacheSettings
+from xfuser.model_executor.layers import fp8_per_token_ln_modulate
 from xfuser.model_executor.models.runner_models.base_model import (
     DIFFUSERS_FROM_SOURCE,
     DefaultInputValues,
@@ -160,6 +161,39 @@ class _Flux3Model(xFuserModel):
     def _post_load_and_state_initialization(self, input_args: dict) -> None:
         super()._post_load_and_state_initialization(input_args)
         self._expose_transformer_signature()
+        if fp8_per_token_ln_modulate.requested():
+            self._use_fp8_input_kernel()
+
+    def _use_fp8_input_kernel(self) -> None:
+        """XFUSER_FLUX3_LN_MOD_FP8=1: the blocks on per-token FP8 linears LayerNorm-modulate and quantize their
+        input in one kernel under torch.compile (fp8_per_token_ln_modulate), whose codes their Q, K, V and gate-up
+        GEMMs take. Not eagerly: the kernel reproduces the compiled stock path, bit for bit. Not under CPU offload,
+        whose FP8 weights wait on the host. Not under --inductor_autotune_reductions, whose LayerNorm configuration
+        the kernel's load check does not compile. Logged by every rank: each checks the kernel on its own GPU."""
+        from xfuser.model_executor.models.transformers.transformer_flux3 import (
+            flux3_block_lists,
+            use_fp8_input_kernel,
+        )
+
+        config = self.config
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        blocks = [block for blocks in flux3_block_lists(self.pipe.transformer) for block in blocks]
+        if not config.use_torch_compile:
+            taken, reason = 0, "it needs --use_torch_compile"
+        elif config.enable_model_cpu_offload or config.enable_group_cpu_offload or config.enable_sequential_cpu_offload:
+            taken, reason = 0, "CPU offload is on"
+        elif config.inductor_autotune_reductions:
+            taken, reason = 0, "--inductor_autotune_reductions is set"
+        else:
+            taken, reason = use_fp8_input_kernel(blocks)
+        message = (
+            f"rank {rank}: transformer: {taken} of {len(blocks)} blocks LayerNorm-modulate and FP8-quantize their "
+            "input in one kernel"
+        )
+        if reason is None:
+            log(message + ".", log_from_all_processes=True)
+        else:
+            logger.warning(f"{message}; {fp8_per_token_ln_modulate.GATE} is set, but the others keep theirs: {reason}.")
 
     def _expose_transformer_signature(self) -> None:
         """Show the denoise step the transformer's real forward parameters.

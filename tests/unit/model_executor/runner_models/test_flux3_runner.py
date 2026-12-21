@@ -319,3 +319,75 @@ def test_a_guided_base_step_counts_both_branches(build_flux3, guidance_scale, cf
 
 def test_the_distilled_model_runs_one_forward_per_step(build_flux3):
     assert build_flux3()._calculate_hybrid_attention_step_multiplier({"guidance_scale": None}) == 1
+
+
+def _flux3_pipe(blocks):
+    return SimpleNamespace(
+        transformer=SimpleNamespace(
+            txt_mode_blocks=blocks[:1],
+            mode_blocks={"image": blocks[1:2], "image_cond": []},
+            single_transformer_blocks=blocks[2:],
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("config", "taken", "message"),
+    [
+        (
+            {"use_torch_compile": True},
+            3,
+            "rank 0: transformer: 3 of 3 blocks LayerNorm-modulate and FP8-quantize their input in one kernel.",
+        ),
+        (
+            {},
+            0,
+            "rank 0: transformer: 0 of 3 blocks LayerNorm-modulate and FP8-quantize their input in one kernel; "
+            "XFUSER_FLUX3_LN_MOD_FP8 is set, but the others keep theirs: it needs --use_torch_compile.",
+        ),
+        (
+            {"use_torch_compile": True, "enable_group_cpu_offload": True},
+            0,
+            "rank 0: transformer: 0 of 3 blocks "
+            "LayerNorm-modulate and FP8-quantize their input in one kernel; XFUSER_FLUX3_LN_MOD_FP8 is set, but the "
+            "others keep theirs: CPU offload is on.",
+        ),
+        (
+            {"use_torch_compile": True, "inductor_autotune_reductions": True},
+            0,
+            "rank 0: transformer: 0 of 3 blocks LayerNorm-modulate and FP8-quantize their input in one kernel; "
+            "XFUSER_FLUX3_LN_MOD_FP8 is set, but the others keep theirs: --inductor_autotune_reductions is set.",
+        ),
+    ],
+    ids=["compiled", "eager", "offload", "autotune"],
+)
+def test_the_fp8_input_kernel_is_set_up_only_under_torch_compile_without_offload_or_autotuning(
+    build_flux3, monkeypatch, config, taken, message
+):
+    """XFUSER_FLUX3_LN_MOD_FP8=1: every rank logs how many blocks take the kernel; a warning says why none do."""
+    import logging
+
+    from xfuser.core.utils import runner_utils
+    from xfuser.model_executor.models.runner_models import flux3
+    from xfuser.model_executor.models.transformers import transformer_flux3
+
+    model = build_flux3("FLUX.3-image-klein-base")
+    for name, value in config.items():
+        monkeypatch.setattr(model.config, name, value)
+    blocks = [object() for _ in range(3)]
+    model.pipe = _flux3_pipe(blocks)
+    seen = []
+    monkeypatch.setattr(transformer_flux3, "use_fp8_input_kernel", lambda b: seen.append(b) or (len(b), None))
+    logged = []
+    monkeypatch.setattr(flux3, "log", lambda text, **kwargs: logged.append(text))
+    records = []
+    handler = logging.Handler(level=logging.WARNING)
+    handler.emit = records.append
+    runner_utils.logger.addHandler(handler)
+    try:
+        model._use_fp8_input_kernel()
+    finally:
+        runner_utils.logger.removeHandler(handler)
+
+    assert seen == ([blocks] if taken else [])
+    assert (logged if taken else [record.getMessage() for record in records]) == [message]

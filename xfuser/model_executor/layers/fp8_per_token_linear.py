@@ -52,14 +52,8 @@ def quantize_weight(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return weight_fp8.contiguous(), scale.reshape(1, -1).to(torch.float32).contiguous()
 
 
-@torch.library.custom_op("xfuser::fp8_per_token_gemm", mutates_args=())
-def _fp8_per_token_gemm(x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor) -> torch.Tensor:
-    """x [M, K] bf16, weight [N, K] FP8, weight_scale [1, N] float32 -> [M, N] bf16."""
-    if x.shape[0] == 0:
-        return x.new_empty((0, weight.shape[0]))
-    aiter = _hipblaslt()
-    x_fp8, x_scale = _quantize_rows()(x, quant_dtype=weight.dtype)
-    return aiter.hipb_mm(
+def _gemm(x_fp8: torch.Tensor, x_scale: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor) -> torch.Tensor:
+    return _hipblaslt().hipb_mm(
         x_fp8,
         weight.t(),
         solution_index=-1,
@@ -69,9 +63,34 @@ def _fp8_per_token_gemm(x: torch.Tensor, weight: torch.Tensor, weight_scale: tor
     )
 
 
+@torch.library.custom_op("xfuser::fp8_per_token_gemm", mutates_args=())
+def _fp8_per_token_gemm(x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor) -> torch.Tensor:
+    """x [M, K] bf16, weight [N, K] FP8, weight_scale [1, N] float32 -> [M, N] bf16."""
+    if x.shape[0] == 0:
+        return x.new_empty((0, weight.shape[0]))
+    x_fp8, x_scale = _quantize_rows()(x, quant_dtype=weight.dtype)
+    return _gemm(x_fp8, x_scale, weight, weight_scale)
+
+
 @_fp8_per_token_gemm.register_fake
 def _(x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor) -> torch.Tensor:
     return x.new_empty((x.shape[0], weight.shape[0]), dtype=torch.bfloat16)
+
+
+@torch.library.custom_op("xfuser::fp8_per_token_gemm_prequantized", mutates_args=())
+def _fp8_per_token_gemm_prequantized(
+    x_fp8: torch.Tensor, x_scale: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor
+) -> torch.Tensor:
+    """x_fp8 [M, K] FP8 and x_scale [M, 1] float32, as `_quantize_rows` gives them, weight [N, K] FP8,
+    weight_scale [1, N] float32 -> [M, N] bf16: `_fp8_per_token_gemm` without its quantization."""
+    if x_fp8.shape[0] == 0:
+        return x_fp8.new_empty((0, weight.shape[0]), dtype=torch.bfloat16)
+    return _gemm(x_fp8, x_scale, weight, weight_scale)
+
+
+@_fp8_per_token_gemm_prequantized.register_fake
+def _(x_fp8, x_scale, weight, weight_scale):
+    return x_fp8.new_empty((x_fp8.shape[0], weight.shape[0]), dtype=torch.bfloat16)
 
 
 class xFuserFP8PerTokenLinear(nn.Module):
@@ -122,6 +141,14 @@ class xFuserFP8PerTokenLinear(nn.Module):
         if self.bias is not None:
             output = output + self.bias
         return output.to(input.dtype).view(*original_shape[:-1], self.out_features)
+
+    def forward_prequantized(self, x_fp8: torch.Tensor, x_scale: torch.Tensor, leading_shape) -> torch.Tensor:
+        """`forward` of a bf16 input of shape ``(*leading_shape, in_features)`` whose rows are already
+        quantized as this layer's own call quantizes them: their FP8 codes [M, K] and float32 scales [M, 1]."""
+        output = torch.ops.xfuser.fp8_per_token_gemm_prequantized(x_fp8, x_scale, self.weight_fp8, self.weight_scale)
+        if self.bias is not None:
+            output = output + self.bias
+        return output.view(*leading_shape, self.out_features)
 
     def _apply(self, fn, *args, **kwargs):
         """Carry the ``weight`` sentinel along with module moves (see xFuserFP8BlockScaleLinear._apply)."""
