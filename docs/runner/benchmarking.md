@@ -39,6 +39,18 @@ Add `--use_torch_compile` to a supported model command. Initial compilation adds
 startup cost and can use extra memory. Reuse the same input shapes to reduce
 the compilation cost per run.
 
+FLUX.3 compiles its text encoder layer by layer. Dynamo's recompile limit (8)
+compiles the first eight decoder layers, and the later layers run eagerly. Set
+`XFUSER_TEXT_ENCODER_REPLAY=1` to replay those eager layers from one CUDA graph:
+
+- The runner captures a graph after the compilation warmup, for the padded
+  length of the first prompt and, where the guider encodes one, of the
+  negative prompt.
+- It replays a graph only after the graph has matched the eager layers bit for
+  bit. Other prompt lengths run the eager layers.
+- The replay needs a compile mode with CUDA graphs and weights that are not
+  sharded or offloaded.
+
 ## Dataset inference
 
 The CSV must contain a `prompt` column, and `--batch_size` is required:

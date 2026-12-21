@@ -15,7 +15,9 @@ from xfuser.core.spectral_progressive_diffusion.hooks import (
 )
 from xfuser.core.utils.runner_utils import log, resize_and_crop_image
 from xfuser.envs import PACKAGES_CHECKER
+from xfuser.logger import init_logger, warn_once
 from xfuser.model_executor.cache.presets import CacheDitAdapterConfig, DBCachePreset, DBCacheSettings
+from xfuser.model_executor.models.runner_models import text_encoder_replay
 from xfuser.model_executor.models.runner_models.base_model import (
     DIFFUSERS_FROM_SOURCE,
     DefaultInputValues,
@@ -32,6 +34,8 @@ from xfuser.model_executor.models.runner_models.loading.contracts import (
     LoadSupport,
     STANDARD_LOAD_ROUTES,
 )
+
+logger = init_logger(__name__)
 
 
 def _deepest_text_encoder_layer(blocks) -> int:
@@ -201,6 +205,55 @@ class _Flux3Model(xFuserModel):
         if PACKAGES_CHECKER._on_rdna4():
             return "default"
         return "reduce-overhead"
+
+    def _compile_model(self, input_args: dict) -> None:
+        super()._compile_model(input_args)
+        if text_encoder_replay.requested():
+            self._replay_text_encoder(input_args)
+
+    def _replay_text_encoder(self, input_args: dict) -> None:
+        """With XFUSER_TEXT_ENCODER_REPLAY=1, replay the text encoder's eager decoder layers from one CUDA graph.
+
+        Dynamo's recompile limit leaves all but the first eight decoder layers eager (text_encoder_replay). The
+        replay warms on the compile warm-up's first prompt and, where the guider asks for unconditional embeddings,
+        the negative prompt, encoded as the pipeline's text-encoder step encodes them. A prompt whose padded window
+        differs from theirs runs the stock path.
+        """
+        mode = self._get_compile_mode()
+        if not self._weights_whole_and_resident():
+            reason = "the weights are sharded or offloaded"
+        elif mode not in self.CUDAGRAPH_COMPILE_MODES:
+            reason = f"the text encoder compiles in mode {mode!r}, without CUDA graphs"
+        else:
+            reason = text_encoder_replay.unsupported()
+        if reason is not None:
+            warn_once(logger, f"{text_encoder_replay.ENV} has no effect: {reason}; the text encoder runs as compiled.")
+            return
+
+        pipe = self.pipe
+        step = pipe.blocks.sub_blocks["text_encoder"]
+        defaults = {param.name: param.default for param in step.inputs}
+        max_sequence_length = input_args.get("max_sequence_length") or defaults["max_sequence_length"]
+        prompts = input_args.get("prompt")
+        prompts = [prompts] if isinstance(prompts, str) else list(prompts or [])
+        warm = prompts[:1]
+        if pipe.requires_unconditional_embeds:
+            warm.append(input_args.get("negative_prompt") or "")
+        device = pipe._execution_device
+
+        def encode(prompt):
+            with torch.no_grad():  # as the step's __call__
+                return step._get_qwen3_vl_prompt_embeds(
+                    text_encoder=pipe.text_encoder,
+                    tokenizer=pipe.tokenizer,
+                    prompt=prompt,
+                    device=device,
+                    max_sequence_length=max_sequence_length,
+                    pad_multiple=step.pad_multiple,
+                    hidden_states_layers=defaults["text_encoder_out_layers"],
+                )
+
+        text_encoder_replay.install(pipe.text_encoder.model.language_model, encode, warm, device)
 
     def _get_runtime_state_pipeline(self):
         # The transformer takes tokens the pipeline already packed 2x2, so it has no
