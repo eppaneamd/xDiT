@@ -21,6 +21,11 @@ So the kernel keeps the tile Inductor takes for FLUX.3's rows, one row per progr
   the scale ``amax * fp32(1 / 448)``, ``y`` times the scale's ``v_rcp_f32`` reciprocal, clamped to +-448 (NaN, as
   ``0 * inf`` of a zero row, to -448), rounded to nearest even.
 
+At FLUX.3 klein's width, 3,072, ``_ln_modulate_fp8_kernel_3072`` computes the same values. There lanes 0-1,023 hold
+two elements and the others one, so every level of the tree within a warp combines two partials of one weight,
+whose quotient is 1/2. That kernel writes those levels out with the constant and without the division, selects the
+row's segment once, and issues all of a row's loads before any store.
+
 ``probe_reason`` checks the equality on the device, against the stock path compiled there, before a model takes
 the kernel.
 """
@@ -56,6 +61,11 @@ INV_FP8_MAX = struct.unpack("f", struct.pack("f", 1.0 / FP8_MAX))[0]
 R0_BLOCK = 2048
 NUM_WARPS = 8
 MAX_K = 2 * R0_BLOCK
+# The width _ln_modulate_fp8_kernel_3072 takes, and the divisibility, in bytes for a pointer and in elements for a row
+# stride, of the arguments its bitwise tests ran with: Triton specializes both on divisibility by 16, and the lanes'
+# layout, which orders the general kernel's tree, can follow the loads' alignment.
+SPECIALIZED_K = 3072
+_ALIGNMENT = 16
 
 # The load-time probe: content rows and text rows (the two-segment case), and the rows' seed.
 _PROBE_ROWS = 96
@@ -318,6 +328,127 @@ if triton is not None:
         if NCHUNK > 1:
             tl.store(q_ptr + (q_off + r1), _quantize(yf1, rcp, FP8_MAX_), m1)
 
+    @triton.jit
+    def _combine_half(mean_1, m2_1, weight_1, mean_2, m2_2, weight_2):
+        # _combine of two partials of one weight: weight_2 / new_weight is 1/2, the new weight 2 weight_1.
+        delta = tl.where(mean_1 == mean_2, 0.0, mean_2 - mean_1)
+        return mean_1 + delta * 0.5, m2_1 + m2_2 + delta * delta * weight_1 * 0.5, weight_1 + weight_1
+
+    @triton.jit
+    def _tree_3072(mean, m2, weight):
+        # _ln_modulate_fp8_kernel's tree over its [1, 2048] lanes at width 3,072, as Triton lowers its tl.reduce:
+        # lane 256 w + 4 t + i is element i of thread t of warp w. Within each thread (lane 0 . lane 1) . (lane 2 .
+        # lane 3), then the warp's 64 threads, then the 8 warps; every level but the warps' combines two partials of
+        # one weight.
+        mean_e, mean_o = tl.split(tl.reshape(mean, [8, 64, 2, 2]))
+        m2_e, m2_o = tl.split(tl.reshape(m2, [8, 64, 2, 2]))
+        weight_e, weight_o = tl.split(tl.reshape(weight, [8, 64, 2, 2]))
+        mean_0, mean_2 = tl.split(mean_e)
+        mean_1, mean_3 = tl.split(mean_o)
+        m2_0, m2_2 = tl.split(m2_e)
+        m2_1, m2_3 = tl.split(m2_o)
+        weight_0, weight_2 = tl.split(weight_e)
+        weight_1, weight_3 = tl.split(weight_o)
+        mean_a, m2_a, weight_a = _combine_half(mean_0, m2_0, weight_0, mean_1, m2_1, weight_1)
+        mean_c, m2_c, weight_c = _combine_half(mean_2, m2_2, weight_2, mean_3, m2_3, weight_3)
+        mean_a, m2_a, weight_a = _combine_half(mean_a, m2_a, weight_a, mean_c, m2_c, weight_c)
+        mean_w, m2_w, weight_w = tl.reduce((mean_a, m2_a, weight_a), 1, _combine_half)
+        mean_r, m2_r, _ = tl.reduce((mean_w, m2_w, weight_w), 0, _combine)
+        return mean_r, m2_r
+
+    @triton.jit(do_not_specialize=["M", "T"])
+    def _ln_modulate_fp8_kernel_3072(
+        xa_ptr,
+        xb_ptr,
+        sha_ptr,
+        sca_ptr,
+        shb_ptr,
+        scb_ptr,
+        at_ptr,
+        ff_ptr,
+        ga_ptr,
+        gb_ptr,
+        hoa_ptr,
+        hob_ptr,
+        q_ptr,
+        s_ptr,
+        M,
+        T,
+        stride_xa,
+        stride_xb,
+        stride_at,
+        stride_ff,
+        stride_hoa,
+        stride_hob,
+        stride_q,
+        K: tl.constexpr,
+        EPS: tl.constexpr,
+        INV_FP8_MAX_: tl.constexpr,
+        FP8_MAX_: tl.constexpr,
+        RESIDUAL: tl.constexpr,
+    ):
+        # _ln_modulate_fp8_kernel at width 3,072, with its arguments and its values: the tree's equal-weight levels
+        # without a division (_tree_3072), the row's segment selected once, and every load before any store.
+        pid = tl.program_id(0)
+        row = pid.to(tl.int64)
+        in_a = pid < T
+        i0 = tl.arange(0, 2048)[None, :]
+        i1 = 2048 + i0
+        m1 = i1 < K
+        x_row = tl.where(in_a, xa_ptr + row * stride_xa, xb_ptr + (row - T) * stride_xb)
+        sh_row = tl.where(in_a, sha_ptr, shb_ptr)
+        sc_row = tl.where(in_a, sca_ptr, scb_ptr)
+        x0 = tl.load(x_row + i0, eviction_policy="evict_first")
+        x1 = tl.load(x_row + i1, m1, other=0.0, eviction_policy="evict_first")
+        if RESIDUAL:
+            a0 = tl.load(at_ptr + row * stride_at + i0, eviction_policy="evict_first")
+            a1 = tl.load(at_ptr + row * stride_at + i1, m1, other=0.0, eviction_policy="evict_first")
+            f0 = tl.load(ff_ptr + row * stride_ff + i0, eviction_policy="evict_first")
+            f1 = tl.load(ff_ptr + row * stride_ff + i1, m1, other=0.0, eviction_policy="evict_first")
+            g_row = tl.where(in_a, ga_ptr, gb_ptr)
+            g0 = tl.load(g_row + i0, eviction_policy="evict_last")
+            g1 = tl.load(g_row + i1, m1, other=0.0, eviction_policy="evict_last")
+        sh0 = tl.load(sh_row + i0, eviction_policy="evict_last")
+        sh1 = tl.load(sh_row + i1, m1, other=0.0, eviction_policy="evict_last")
+        sc0 = tl.load(sc_row + i0, eviction_policy="evict_last")
+        sc1 = tl.load(sc_row + i1, m1, other=0.0, eviction_policy="evict_last")
+
+        if RESIDUAL:
+            # _load_residual_row's sum, stored as this block's input.
+            ho_row = tl.where(in_a, hoa_ptr + row * stride_hoa, hob_ptr + (row - T) * stride_hob)
+            h0 = (x0.to(tl.float32) + g0.to(tl.float32) * (a0.to(tl.float32) + f0.to(tl.float32))).to(tl.bfloat16)
+            h1 = (x1.to(tl.float32) + g1.to(tl.float32) * (a1.to(tl.float32) + f1.to(tl.float32))).to(tl.bfloat16)
+            tl.store(ho_row + i0, h0)
+            tl.store(ho_row + i1, h1, m1)
+            v0 = h0.to(tl.float32)
+            v1 = h1.to(tl.float32)
+        else:
+            v0 = x0.to(tl.float32)
+            v1 = x1.to(tl.float32)
+
+        # 1. The mean and m2: _ln_modulate_fp8_kernel's step per lane, then _tree_3072.
+        mean = v0
+        m2 = tl.zeros([1, 2048], tl.float32)
+        weight = tl.full([1, 2048], 1.0, tl.float32)
+        delta = v1 - mean
+        mean_n = mean + delta * 0.5
+        m2_n = m2 + delta * (v1 - mean_n)
+        mean = tl.where(m1, mean_n, mean)
+        m2 = tl.where(m1, m2_n, m2)
+        weight = tl.where(m1, weight + 1, weight)
+        mean_r, m2_r = _tree_3072(mean, m2, weight)
+
+        # 2. and 3. as _ln_modulate_fp8_kernel.
+        yf0 = _bf16_value(_modulate(v0, mean_r, m2_r, sc0.to(tl.float32), sh0.to(tl.float32), K, EPS))
+        yf1 = _bf16_value(_modulate(v1, mean_r, m2_r, sc1.to(tl.float32), sh1.to(tl.float32), K, EPS))
+        amax = tl.maximum(tl.full([1, 2048], float("-inf"), tl.float32), tl.abs(yf0), tl.PropagateNan.ALL)
+        amax = tl.where(m1, tl.maximum(amax, tl.abs(yf1), tl.PropagateNan.ALL), amax)
+        scale = triton_helpers.max2(amax, 1)[:, None] * tl.full([1, 1], INV_FP8_MAX_, tl.float32)
+        rcp = _rcp(scale)
+        tl.store(s_ptr + pid + tl.zeros([1, 1], tl.int32), scale)
+        tl.store(q_ptr + row * stride_q + i0, _quantize(yf0, rcp, FP8_MAX_))
+        tl.store(q_ptr + row * stride_q + i1, _quantize(yf1, rcp, FP8_MAX_), m1)
+
 
 def _rows(x: torch.Tensor, k: int, name: str) -> torch.Tensor:
     if x.dtype != torch.bfloat16:
@@ -342,6 +473,17 @@ def empty_codes(rows: int, k: int, device: torch.device) -> Tuple[torch.Tensor, 
     )
 
 
+def _takes_3072(k, rows, features) -> bool:
+    """Whether _ln_modulate_fp8_kernel_3072 takes a call of width ``k`` on these [n, K] and [K] rows: as in its
+    bitwise tests, the pointer of each ``_ALIGNMENT``-byte aligned, and the row stride of each [n, K] one a multiple
+    of ``_ALIGNMENT``. The call's row scales are not among them."""
+    return (
+        k == SPECIALIZED_K
+        and all(t.data_ptr() % _ALIGNMENT == 0 and t.stride(0) % _ALIGNMENT == 0 for t in rows)
+        and all(t.data_ptr() % _ALIGNMENT == 0 for t in features)
+    )
+
+
 def _launch(k, eps, a, b, t_rows, out, residual=None):
     """The kernel on segment a's ``t_rows`` rows, then segment b's; each segment (rows [n, K], shift, scale, gate),
     the [K] rows bf16 and the gate None without ``residual``: (attn [M, K], ff [M, K], segment a's and b's
@@ -353,40 +495,18 @@ def _launch(k, eps, a, b, t_rows, out, residual=None):
     if m_rows:
         # Without residual, the residual form's pointers are unread: any tensor of the call stands in.
         at, fo, hoa, hob = residual if residual is not None else (xb, xb, xb, xb)
-        _ln_modulate_fp8_kernel[(m_rows,)](
-            xa,
-            xb,
-            sha,
-            sca,
-            shb,
-            scb,
-            at,
-            fo,
-            shb if ga is None else ga,
-            shb if gb is None else gb,
-            hoa,
-            hob,
-            codes,
-            scales,
-            m_rows,
-            t_rows,
-            xa.stride(0),
-            xb.stride(0),
-            at.stride(0),
-            fo.stride(0),
-            hoa.stride(0),
-            hob.stride(0),
-            codes.stride(0),
-            K=k,
-            EPS=eps,
-            INV_FP8_MAX_=INV_FP8_MAX,
-            FP8_MAX_=FP8_MAX,
-            R0=R0_BLOCK,
-            NCHUNK=triton.cdiv(k, R0_BLOCK),
-            RESIDUAL=residual is not None,
-            num_warps=NUM_WARPS,
-            num_stages=1,
-        )
+        ga, gb = shb if ga is None else ga, shb if gb is None else gb
+        rows, features = (xa, xb, at, fo, hoa, hob, codes), (sha, sca, shb, scb, ga, gb)
+        args = (xa, xb, sha, sca, shb, scb, at, fo, ga, gb, hoa, hob, codes, scales, m_rows, t_rows)
+        args += tuple(t.stride(0) for t in (xa, xb, at, fo, hoa, hob, codes))
+        meta = dict(K=k, EPS=eps, INV_FP8_MAX_=INV_FP8_MAX, FP8_MAX_=FP8_MAX, RESIDUAL=residual is not None)
+        if _takes_3072(k, rows, features):
+            _ln_modulate_fp8_kernel_3072[(m_rows,)](*args, **meta, num_warps=NUM_WARPS, num_stages=1)
+        else:
+            chunks = -(-k // R0_BLOCK)
+            _ln_modulate_fp8_kernel[(m_rows,)](
+                *args, **meta, R0=R0_BLOCK, NCHUNK=chunks, num_warps=NUM_WARPS, num_stages=1
+            )
     return codes, scales
 
 

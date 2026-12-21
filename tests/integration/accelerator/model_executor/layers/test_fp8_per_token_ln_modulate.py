@@ -4,6 +4,8 @@ The stock path is Inductor's compiled LayerNorm-modulate under the runner's defa
 AITER's per-token FP8 quantization of its bf16 output, as each per-token FP8 linear runs it.
 """
 
+import functools
+
 import pytest
 import torch
 from diffusers.models.transformers.transformer_flux3 import Flux3ModeTransformerBlock, Flux3SingleTransformerBlock
@@ -15,6 +17,9 @@ from xfuser.model_executor.layers import fp8_per_token_ln_modulate as ln_modulat
 from xfuser.model_executor.models.transformers import transformer_flux3
 
 pytestmark = pytest.mark.rocm
+
+triton = pytest.importorskip("triton")
+tl = pytest.importorskip("triton.language")
 
 # FLUX.3 klein base: 3,072 wide, 24 heads of 128, LayerNorm eps 1e-6.
 K, HEADS, EPS = 3072, 24, 1e-6
@@ -272,13 +277,9 @@ def test_a_block_on_the_kernel_gives_the_stock_blocks_bits(quantize, monkeypatch
         assert _bits_equal(actual, expected)
 
 
-# The joint blocks of rank 0 and of the other ranks, the image-mode blocks and the text-mode blocks, as above.
-@pytest.mark.parametrize(("text_rows", "rows"), [(80, 4036), (0, 4116), (0, 4096), (0, 80)])
-@torch.no_grad()
-def test_the_residual_form_gives_the_stock_sum_codes_and_scales(quantize, text_rows, rows):
-    """The previous block's gated residual, as Inductor compiles it, then the kernel on the sum; a quarter of the
-    rows sum to near zero."""
-    torch._dynamo.reset()
+def _residual_inputs(text_rows, rows):
+    """A block's input, attention and feed-forward rows and modulations, a quarter of the rows summing to near zero,
+    and the next block's shift and scale rows."""
     total_rows = text_rows + rows
     h, h_text = _rows(rows, seed=21), _rows(text_rows, seed=22)
     attn, ff = _rows(total_rows, seed=23), _rows(total_rows, seed=24)
@@ -289,6 +290,19 @@ def test_the_residual_form_gives_the_stock_sum_codes_and_scales(quantize, text_r
     h_text[:, : text_rows // 4] = (-gate_text.float() * total[:, :text_rows])[:, : text_rows // 4].to(torch.bfloat16)
     shift, scale, _ = torch.chunk(_modulation(1, seed=27)[0, 0], 3)
     shift_text, scale_text, _ = torch.chunk(_modulation(1, seed=28)[0, 0], 3)
+    return h, h_text, attn, ff, mod, mod_text, gate, gate_text, shift, scale, shift_text, scale_text
+
+
+# The joint blocks of rank 0 and of the other ranks, the image-mode blocks and the text-mode blocks, as above.
+@pytest.mark.parametrize(("text_rows", "rows"), [(80, 4036), (0, 4116), (0, 4096), (0, 80)])
+@torch.no_grad()
+def test_the_residual_form_gives_the_stock_sum_codes_and_scales(quantize, text_rows, rows):
+    """The previous block's gated residual, as Inductor compiles it, then the kernel on the sum; a quarter of the
+    rows sum to near zero."""
+    torch._dynamo.reset()
+    h, h_text, attn, ff, mod, mod_text, gate, gate_text, shift, scale, shift_text, scale_text = _residual_inputs(
+        text_rows, rows
+    )
 
     with torch._inductor.config.patch(ln_modulate.reduction_settings()):
         if text_rows:
@@ -403,3 +417,78 @@ def test_a_block_summing_a_shards_residual_gives_the_stock_blocks_bits_and_align
     for expected, actual in zip(stock, taken):
         assert _bits_equal(actual, expected)
     assert taken_unaligned == stock_unaligned
+
+
+class _Launches:
+    """A kernel whose launches are counted."""
+
+    def __init__(self, kernel):
+        self.kernel, self.count = kernel, 0
+
+    def __getitem__(self, grid):
+        self.count += 1
+        return self.kernel[grid]
+
+
+# The joint blocks of rank 0 and the image-mode blocks, as above, in both forms.
+@pytest.mark.parametrize("residual", [False, True])
+@pytest.mark.parametrize(("text_rows", "rows"), [(80, 4036), (0, 4096)])
+@torch.no_grad()
+def test_the_3072_wide_kernel_gives_the_general_kernels_bits(monkeypatch, residual, text_rows, rows):
+    h, h_text, attn, ff, mod, mod_text, gate, gate_text, shift, scale, shift_text, scale_text = _residual_inputs(
+        text_rows, rows
+    )
+    if residual:
+        text = (h_text, _row(gate_text), shift_text, scale_text) if text_rows else None
+        call = functools.partial(ln_modulate.residual_ln_modulate_fp8, h, attn, ff, _row(gate), shift, scale, text)
+    else:
+        text = (h_text, shift_text, scale_text) if text_rows else None
+        call = functools.partial(ln_modulate.ln_modulate_fp8, h, shift, scale, text)
+    specialized = _Launches(ln_modulate._ln_modulate_fp8_kernel_3072)
+    monkeypatch.setattr(ln_modulate, "_ln_modulate_fp8_kernel_3072", specialized)
+
+    taken = call(eps=EPS)
+    monkeypatch.setattr(ln_modulate, "SPECIALIZED_K", 0)
+    general = call(eps=EPS)
+
+    assert specialized.count == 1
+    for actual, expected in zip(taken, general, strict=True):
+        assert actual is None if expected is None else _bits_equal(actual, expected)
+
+
+@triton.jit
+def _trees(mean_ptr, m2_ptr, weight_ptr, out_ptr, SPECIALIZED: tl.constexpr):
+    # One row of 2,048 lane states a program; each lane stores the row's mean and m2 as that lane holds them.
+    row = tl.program_id(0).to(tl.int64)
+    lane = tl.arange(0, 2048)[None, :]
+    mean = tl.load(mean_ptr + row * 2048 + lane)
+    m2 = tl.load(m2_ptr + row * 2048 + lane)
+    weight = tl.load(weight_ptr + row * 2048 + lane)
+    if SPECIALIZED:
+        mean_r, m2_r = ln_modulate._tree_3072(mean, m2, weight)
+    else:
+        mean_red, m2_red, _ = tl.reduce((mean, m2, weight), 1, ln_modulate._combine)
+        mean_r, m2_r = mean_red[:, None], m2_red[:, None]
+    tl.store(out_ptr + row * 4096 + lane, tl.where(lane >= 0, mean_r, 0.0))
+    tl.store(out_ptr + row * 4096 + 2048 + lane, tl.where(lane >= 0, m2_r, 0.0))
+
+
+@torch.no_grad()
+def test_the_3072_wide_tree_gives_the_general_trees_bits_in_every_lane():
+    """The two kernels' trees over random lane states with a 3,072-wide row's weights (two elements in lanes 0-1,023,
+    one in the others): every lane's mean and m2, bit for bit."""
+    rows = 4096
+    generator = torch.Generator(device="cuda").manual_seed(31)
+    spread = torch.exp(torch.randn(rows, 1, device="cuda", generator=generator))
+    mean = torch.randn(rows, 2048, device="cuda", generator=generator) * spread
+    weight = torch.ones(rows, 2048, device="cuda")
+    weight[:, :1024] = 2.0
+    m2 = torch.rand(rows, 2048, device="cuda", generator=generator) * (weight - 1)
+    outputs = []
+    for specialized in (True, False):
+        out = torch.empty(rows, 4096, device="cuda")
+        _trees[(rows,)](mean, m2, weight, out, SPECIALIZED=specialized, num_warps=ln_modulate.NUM_WARPS, num_stages=1)
+        outputs.append(out)
+
+    assert outputs[1].any()
+    assert torch.equal(outputs[0].view(torch.int32), outputs[1].view(torch.int32))
