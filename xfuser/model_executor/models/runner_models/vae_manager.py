@@ -104,9 +104,10 @@ _PADDED_HEAD_DIM = 512
 #   weights, on 2 and 8 GPUs at 1024x1024, 1040x1040 and 2048x2048.
 # The rows decoded after the mid block run the same code with and without the split. On 8 GPUs the decoded image did
 # not repeat bit for bit from one stock decode to the next on some nodes, also without the split
-# (docs/methods/parallel_vae.md). On MI355X at 1040x1040 on 8 GPUs, the split's attention output was the stock one to
-# the bit within one process, on two nodes. Between a process with the split and one without it, it matched on one
-# node and differed on every rank on another, for a reason not identified.
+# (docs/methods/parallel_vae.md). On MI355X at 1040x1040 on 8 GPUs, with the same attention input on every rank, the
+# split's attention output was the stock one to the bit, within one process and between processes. Where MIOpen has no
+# stored choice, each rank times the convolution solvers itself, so ranks can get different inputs; the split's
+# all-gather then carries one rank's input into every rank's output.
 # The split also runs at other sizes, aspect ratios, batches, rank counts and head shapes, on other VAEs that DistVAE's
 # 2D adapter decodes, and with other torch and HIP versions, wherever the latent image has at least as many positions
 # as there are ranks. None of those was measured.

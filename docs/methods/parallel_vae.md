@@ -34,21 +34,28 @@ the unsplit attention at two scopes:
   FLUX.3's VAE architecture and random weights. The rows the 2D adapter decodes
   after the mid block run the same code with and without the split. On 8 GPUs,
   the decoded image did not repeat bit for bit from one decode to the next on
-  some nodes, also without the split: at 1040x1040 on MI355X and MI350X (on
-  MI350X with main's tree too), and at 1024x1024 on MI350X. In the one run that
-  checksummed each module's output while the image varied (MI350X, 1040x1040),
+  some nodes, also without the split: at 1040x1040 on MI355X and MI350X, with
+  main's tree too, and at 1024x1024 on MI350X. In the runs that checksummed
+  each module's output while the image varied (MI355X and MI350X, 1040x1040),
   the first difference came after the mid block.
 
 On MI355X at 1040x1040 on 8 GPUs:
 
 - Split and stock decodes alternated in one process on two nodes. The
-  attention output was the same to the bit on both. On the node that
-  checksummed every module, the mid block's output had the same per-row
-  checksums.
-- Between a process with the split and one without it, every module's per-row
-  checksums matched on one node. On another, the attention output's differed
-  on every rank, 7 of them from equal Q, K and V, and so did the decoder
-  output's. What makes them differ is not identified.
+  attention output was the same to the bit on both.
+- On a third node, with the same attention input on every rank, the attention
+  output was the same to the bit between processes too: in 23 of 23 split and
+  stock pairs.
+- Where MIOpen has no stored choice for a convolution, each rank times the
+  solvers itself, and ranks may pick different ones. They can then run the mid
+  block on different inputs. The split all-gathers the bands, so one rank's
+  input reaches every rank's attention output; without the split, only its
+  own.
+- This fits a fourth node, where split and stock processes differed on every
+  rank: there, one rank's input convolution ran another solver in the split's
+  process. That node was not rerun.
+- Main's own decode gave a different image in each of 6 processes that timed
+  the solvers anew.
 
 Other sizes and aspect ratios, batches, rank counts and head shapes, and other
 VAEs that DistVAE's 2D adapter decodes, were not measured, nor were other

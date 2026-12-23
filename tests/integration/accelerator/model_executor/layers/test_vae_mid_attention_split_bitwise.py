@@ -164,8 +164,8 @@ def test_parallel_vae_decode_with_the_split_has_the_stock_mid_block(accelerator_
     """The real parallel decode, on 2 and 8 GPUs: the mid block's output with the split is the stock one to the bit.
 
     The image is not compared: on 8 ranks, the decoded image did not repeat bit for bit from one stock decode to the
-    next on some nodes, at 1040x1040 on MI355X and MI350X (on MI350X with main's tree too) and at 1024x1024 on MI350X.
-    In the one run that checksummed each module's output while the image varied (MI350X, 1040x1040), the first
+    next on some nodes, at 1040x1040 on MI355X and MI350X (with main's tree too) and at 1024x1024 on MI350X. In the
+    runs that checksummed each module's output while the image varied (MI355X and MI350X, 1040x1040), the first
     difference came after the mid block.
     """
     _require_split_arch()
