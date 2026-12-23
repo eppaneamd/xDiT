@@ -22,7 +22,7 @@ from xfuser.core.distributed import (
 )
 from xfuser.core.distributed.fp8_comms import register_fp8_comms_eligible_modules
 from xfuser.model_executor.layers import usp_sdma
-from xfuser.model_executor.layers.fused_gateup_swiglu_flux3_flydsl import gateup_swiglu
+from xfuser.model_executor.layers.fused_gateup_swiglu_flux3_flydsl import gateup_swiglu, rows_in_range
 from xfuser.model_executor.layers.fused_qkv_norm_rope_flux3_flydsl import qkv_norm_rope_pack, serves_fp8
 from xfuser.model_executor.layers.usp import USP, attention
 from xfuser.model_executor.models.transformers.transformers_utils import (
@@ -179,13 +179,30 @@ class xFuserFlux3SdmaAttnProcessor(xFuserFlux3AttnProcessor):
 
 class xFuserFlux3FeedForward(Flux3FeedForward):
     """Flux3FeedForward whose gate-up linear and SwiGLU run as one AITER FlyDSL GEMM where the call
-    takes it (``fused_gateup_swiglu_flux3_flydsl.gateup_swiglu``), and as diffusers' forward otherwise."""
+    takes it (``fused_gateup_swiglu_flux3_flydsl.gateup_swiglu``), and as diffusers' forward otherwise.
+
+    ``set_rows`` decides from the rows of the next calls whether they may take the kernel, before the
+    compiled block runs: inside it, a check on the row count would change the block's compiled kernels.
+    """
+
+    # Until set_rows runs, every call runs diffusers' forward.
+    rows_take_kernel = False
+
+    def set_rows(self, rows: int) -> None:
+        """Set the rows (batch x tokens) of this feed-forward's next calls."""
+        take = rows_in_range(self.linear_in, rows)
+        # Written on the first call, then only on a change: a stage's rows rarely change, and
+        # nn.Module.__setattr__ is slow. From the first call the compiled blocks guard this instance's
+        # value, not the class default.
+        if self.__dict__.get("rows_take_kernel") is not take:
+            self.rows_take_kernel = take
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        hidden = gateup_swiglu(self.linear_in, x)
-        if hidden is None:
-            return super().forward(x)
-        return self.linear_out(hidden)
+        if self.rows_take_kernel:
+            hidden = gateup_swiglu(self.linear_in, x)
+            if hidden is not None:
+                return self.linear_out(hidden)
+        return super().forward(x)
 
 
 def flux3_blocks(transformer) -> tuple[torch.nn.Module, ...]:
@@ -249,6 +266,17 @@ class xFuserFlux3Transformer2DWrapper(Flux3Transformer2DModel):
         for block in flux3_blocks(self):
             if type(block.ff) is Flux3FeedForward:
                 block.ff.__class__ = xFuserFlux3FeedForward
+        # Each stage's feed-forwards, whose rows the forward sets before the stage's blocks run. Kept
+        # here: a step cache puts its own module in place of the joint block list during a call.
+        self._feedforwards = {
+            name: [block.ff for block in blocks if type(block.ff) is xFuserFlux3FeedForward]
+            for name, blocks in (
+                ("txt", self.txt_mode_blocks),
+                ("image", self.mode_blocks["image"]),
+                ("image_cond", self.mode_blocks["image_cond"]),
+                ("joint", self.single_transformer_blocks),
+            )
+        }
         # The RoPE tables and modulations every compiled block of a step reads, and the
         # RoPE tables (float64, many small kernels) and text projection of a call's ids and
         # prompt embeddings, which its steps share.
@@ -281,6 +309,13 @@ class xFuserFlux3Transformer2DWrapper(Flux3Transformer2DModel):
             index, mod_row, _ = pieces[0] if pieces else (0, mod_rows[0], 0)
             return self._modulation(f"joint.content_mod{index}", mod_row, length)
         return torch.cat([mod_row.expand(-1, overlap, -1) for _, mod_row, overlap in pieces], dim=1)
+
+    def _set_feedforward_rows(self, stage: str, hidden_states: torch.Tensor) -> None:
+        """Give the stage's feed-forwards the rows of this rank's ``hidden_states``, which each block's
+        feed-forward sees."""
+        rows = hidden_states.shape[:-1].numel()
+        for ff in self._feedforwards[stage]:
+            ff.set_rows(rows)
 
     def _rotary(self, name: str, rotary_emb: Tuple[torch.Tensor, torch.Tensor]) -> Tuple[torch.Tensor, torch.Tensor]:
         return self._block_inputs(f"{name}.cos", rotary_emb[0]), self._block_inputs(f"{name}.sin", rotary_emb[1])
@@ -323,6 +358,7 @@ class xFuserFlux3Transformer2DWrapper(Flux3Transformer2DModel):
 
         temb_mod = self._modulation(f"{name}.mod", mod_row, hidden_states.shape[1])
         rotary_emb = self._rotary(name, rotary_emb)
+        self._set_feedforward_rows(name, hidden_states)
         for block in blocks:
             hidden_states = block(hidden_states, temb_mod, rotary_emb)
         return hidden_states if local else gather_and_unpad(hidden_states, pad, dim=1)
@@ -434,6 +470,8 @@ class xFuserFlux3Transformer2DWrapper(Flux3Transformer2DModel):
         joint_rotary_emb = self._rotary(
             "joint", tuple(chunk_and_pad_sequence(r, sp_rank, sp_world_size, pad, dim=0) for r in joint_rotary_emb)
         )
+        # A joint block's feed-forward sees the chunk's text and content rows together.
+        self._set_feedforward_rows("joint", joint_states)
 
         # Text tokens of this rank's chunk: the leading part, possibly none.
         chunk_len = joint_states.shape[1]

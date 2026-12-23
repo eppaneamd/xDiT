@@ -85,6 +85,7 @@ def test_the_feedforward_takes_the_kernel_from_min_rows(rows, monkeypatch):
     ff = _feedforward()
     x = _input(rows)
 
+    ff.set_rows(rows)
     with torch.no_grad():
         got = ff(x)
         stock = Flux3FeedForward.forward(ff, x)
@@ -110,6 +111,7 @@ def test_compiled_feedforward_runs_the_kernel():
 
     ff = _feedforward()
     x = _input(4116)
+    ff.set_rows(4116)
     with torch.no_grad():
         eager = ff(x)
         compiled = torch.compile(ff, backend=backend, fullgraph=True)(x)
@@ -122,6 +124,7 @@ def test_compiled_feedforward_runs_the_kernel():
 def test_cuda_graph_replays_run_the_kernel_on_each_input():
     """FLUX.3 compiles with mode="reduce-overhead": after warm-up, its calls replay a CUDA graph."""
     ff = _feedforward()
+    ff.set_rows(4116)
     compiled = torch.compile(ff, mode="reduce-overhead", fullgraph=True)
     first = _input(4116)
     second = torch.randn_like(first)

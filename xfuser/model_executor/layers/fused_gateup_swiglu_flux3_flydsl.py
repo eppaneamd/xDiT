@@ -16,13 +16,20 @@ Envelope
 gfx950 and an AITER whose ``flydsl_hgemm`` takes ``swiglu``; inference (grad off); a ``linear_in`` that
 is an ``nn.Linear`` without bias whose weight is an ordinary contiguous bf16 parameter of a shape in
 ``MIN_ROWS``; a bf16 input on the weight's GPU with at least that many rows (batch x tokens), and below
-2 GiB. Elsewhere ``gateup_swiglu`` returns None and the feed-forward runs as diffusers builds it. On
-gfx950 with an AITER without ``swiglu``, the first call that is otherwise eligible logs a warning once.
+2 GiB. ``rows_in_range`` decides the rows, ``gateup_swiglu`` the rest; elsewhere the feed-forward runs as
+diffusers builds it. On gfx950 with an AITER without ``swiglu``, the first call that is otherwise eligible
+logs a warning once.
 
 The checks on tensors and modules are guards under torch.compile and import nothing, so they break
 no graph. The arch and AITER check imports AITER and may log, which Dynamo cannot trace: under
 ``assume_constant_result`` it runs in Python while Dynamo traces, and the graph holds its result. The
 launch is a custom op, opaque to Dynamo.
+
+The row count is decided outside the compiled block. A check on it there bounds the block's dynamic row
+count; on ROCm, Inductor then tags more of the block kernels' pointer arguments ``tt.pointer_range=32``
+(all 32 at 1024x1024 under Ulysses 4, against 4 without the bound), and Triton compiles the block's
+normalization kernels to other floating-point instructions. The image then changes where the kernel never
+runs. The transformer calls ``rows_in_range`` before its compiled blocks, per call.
 """
 
 from typing import Optional
@@ -80,8 +87,20 @@ def _on_kernel_gpu(x: torch.Tensor) -> bool:
     return x.is_cuda and _available()
 
 
+def rows_in_range(linear_in: torch.nn.Module, rows: int) -> bool:
+    """Whether ``rows`` rows (batch x tokens) of input to ``linear_in`` are in the kernel's range: at least its
+    weight shape's ``MIN_ROWS``, and below 2 GiB. Decided outside the compiled block (module docstring)."""
+    # Another module in the linear's place, such as an FP8 linear whose weight is None, never takes the kernel.
+    if type(linear_in) is not torch.nn.Linear:
+        return False
+    weight = linear_in.weight
+    min_rows = MIN_ROWS.get(tuple(weight.shape))
+    return min_rows is not None and min_rows <= rows and rows * weight.shape[1] < _MAX_INPUT_ELEMENTS
+
+
 def gateup_swiglu(linear_in: torch.nn.Module, x: torch.Tensor) -> Optional[torch.Tensor]:
-    """``Flux3SwiGLU()(linear_in(x))`` from one AITER FlyDSL GEMM, or None outside the envelope."""
+    """``Flux3SwiGLU()(linear_in(x))`` from one AITER FlyDSL GEMM, or None outside the envelope. The caller
+    has checked ``x``'s rows with ``rows_in_range``; this checks the rest, with no check on the row count."""
     if torch.is_grad_enabled() or type(linear_in) is not torch.nn.Linear or linear_in.bias is not None:
         return None
     weight = linear_in.weight
@@ -89,13 +108,12 @@ def gateup_swiglu(linear_in: torch.nn.Module, x: torch.Tensor) -> Optional[torch
     # without plain_linear, whose torchao import would break the graph where torchao is missing.
     if type(weight) is not torch.nn.Parameter:
         return None
-    min_rows = MIN_ROWS.get(tuple(weight.shape))
-    if min_rows is None or weight.dtype != torch.bfloat16 or not weight.is_contiguous():
+    if tuple(weight.shape) not in MIN_ROWS or weight.dtype != torch.bfloat16 or not weight.is_contiguous():
         return None
     k = weight.shape[1]
     if x.dtype != torch.bfloat16 or x.device != weight.device or x.shape[-1] != k:
         return None
-    if not min_rows * k <= x.numel() < _MAX_INPUT_ELEMENTS or not _on_kernel_gpu(x):
+    if not _on_kernel_gpu(x):
         return None
     hidden = torch.ops.xfuser.flux3_ff_gateup_swiglu(x.reshape(-1, k), weight)
     return hidden.unflatten(0, x.shape[:-1])
