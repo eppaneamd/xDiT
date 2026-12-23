@@ -32,12 +32,15 @@ the unsplit attention at two scopes:
 - In the parallel decode on 2 and 8 GPUs at 1024x1024, 1040x1040 and 2048x2048,
   the mid block's output, the attention included, is the same to the bit, with
   FLUX.3's VAE architecture and random weights. The rows the 2D adapter decodes
-  after the mid block run the same code with and without the split. On 8 GPUs,
-  the decoded image did not repeat bit for bit from one decode to the next on
-  some nodes, also without the split: at 1040x1040 on MI355X and MI350X, with
-  main's tree too, and at 1024x1024 on MI350X. In the runs that checksummed
-  each module's output while the image varied (MI355X and MI350X, 1040x1040),
-  the first difference came after the mid block.
+  after the mid block run the same code with and without the split.
+
+On 8 GPUs, the decoded image did not repeat bit for bit from one decode to the
+next on some nodes, also without the split:
+
+- At 1040x1040 and 1024x1024 on MI355X, and at 1040x1040 on MI350X, with main's
+  tree too. In the runs that checksummed each module's output while the image
+  varied there, the first difference came after the mid block.
+- At 1024x1024 on MI350X.
 
 On MI355X at 1040x1040 on 8 GPUs:
 
@@ -56,6 +59,23 @@ On MI355X at 1040x1040 on 8 GPUs:
   process. That node was not rerun.
 - Main's own decode gave a different image in each of 6 processes that timed
   the solvers anew.
+
+The sharded decode (`--parallel_vae_impl sharded`, below) repeated its image
+across processes where DistVAE's decode did not. On 8 MI355X GPUs, with main's
+tree, PyTorch 2.14 and HIP 7.18, both decoded the same latents with FLUX.3's VAE
+and its weights. Each ran in 5 fresh processes at 1040x1040 and at 1024x1024:
+
+- The sharded decode gave one image at each size. Main's DistVAE decode gave 5
+  images, and in 3 of its 5 processes the image also varied from one decode to
+  the next.
+- The sharded decode runs none of the VAE's convolutions through MIOpen. Its
+  image differs from DistVAE's: it rounds less often than diffusers' bf16
+  decode.
+- Against an fp32 decode of the same latents on one GPU, its PSNR was 64.6 dB
+  at both sizes, and DistVAE's 60.7 to 61.3 dB.
+- With empty kernel caches, its first decode in a process took a median of
+  21 s, against 11 to 13 s for DistVAE. Later decodes took 0.43x to 0.47x
+  DistVAE's time (medians).
 
 Other sizes and aspect ratios, batches, rank counts and head shapes, and other
 VAEs that DistVAE's 2D adapter decodes, were not measured, nor were other
