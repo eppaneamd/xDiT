@@ -12,9 +12,80 @@ With tiling disabled and a supported VAE, **`--use_parallel_vae` enables row
 sharding**. Supported decoder layers process local rows. Convolutions exchange
 boundary rows. GroupNorm shares statistics where required.
 
-Some work remains replicated. The 2D adapter starts sharding after the input
-convolution and mid-block. Row sharding aims to reduce activation memory while
-matching unsharded decoding within numerical tolerance.
+Row sharding aims to reduce activation memory while matching unsharded decoding
+within numerical tolerance. Some work remains replicated. The 2D adapter starts
+sharding after the input convolution and mid-block.
+
+By default, the 2D adapter's ranks split the mid-block attention when every rank
+of the VAE group runs on a gfx950 GPU (MI350X, MI355X) and the VAE is in bf16.
+Each rank computes the attention for its own band of query rows, and the ranks
+all-gather the bands.
+
+On MI350X with PyTorch 2.14 and HIP 7.18, the split was compared in bf16 with
+the unsplit attention at two scopes:
+
+- The attention output is the same to the bit for groups of 2 to 8 ranks at five
+  square sizes (512x512, 1024x1024, 1040x1040, 2048x2048 and 4096x4096), and at
+  a batch of two at 1024x1024 and 1040x1040. It was emulated on one GPU, with
+  FLUX.3's VAE mid-block attention shape (one head of 512 dimensions) and random
+  weights.
+- In the parallel decode on 2 and 8 GPUs at 1024x1024, 1040x1040 and 2048x2048,
+  the mid block's output, the attention included, is the same to the bit, with
+  FLUX.3's VAE architecture and random weights. The rows the 2D adapter decodes
+  after the mid block run the same code with and without the split.
+
+On 8 GPUs, the decoded image did not repeat bit for bit from one decode to the
+next on some nodes, also without the split:
+
+- At 1040x1040 and 1024x1024 on MI355X, and at 1040x1040 on MI350X, with main's
+  tree too. In the runs that checksummed each module's output while the image
+  varied there, the first difference came after the mid block.
+- At 1024x1024 on MI350X.
+
+On MI355X at 1040x1040 on 8 GPUs:
+
+- Split and stock decodes alternated in one process on two nodes. The
+  attention output was the same to the bit on both.
+- On a third node, with the same attention input on every rank, the attention
+  output was the same to the bit between processes too: in 23 of 23 split and
+  stock pairs.
+- Where MIOpen has no stored choice for a convolution, each rank times the
+  solvers itself, and ranks may pick different ones. They can then run the mid
+  block on different inputs. The split all-gathers the bands, so one rank's
+  input reaches every rank's attention output; without the split, only its
+  own.
+- This fits a fourth node, where split and stock processes differed on every
+  rank: there, one rank's input convolution ran another solver in the split's
+  process. That node was not rerun.
+- Main's own decode gave a different image in each of 6 processes that timed
+  the solvers anew.
+
+The sharded decode (`--parallel_vae_impl sharded`, below) repeated its image
+across processes where DistVAE's decode did not. On 8 MI355X GPUs, with main's
+tree, PyTorch 2.14 and HIP 7.18, both decoded the same latents with FLUX.3's VAE
+and its weights. Each ran in 5 fresh processes at 1040x1040 and at 1024x1024:
+
+- The sharded decode gave one image at each size. Main's DistVAE decode gave 5
+  images, and in 3 of its 5 processes the image also varied from one decode to
+  the next.
+- The sharded decode runs none of the VAE's convolutions through MIOpen. Its
+  image differs from DistVAE's: it rounds less often than diffusers' bf16
+  decode.
+- Against an fp32 decode of the same latents on one GPU, its PSNR was 64.6 dB
+  at both sizes, and DistVAE's 60.7 to 61.3 dB.
+- With empty kernel caches, its first decode in a process took a median of
+  21 s, against 11 to 13 s for DistVAE. Later decodes took 0.43x to 0.47x
+  DistVAE's time (medians).
+
+Other sizes and aspect ratios, batches, rank counts and head shapes, and other
+VAEs that DistVAE's 2D adapter decodes, were not measured, nor were other
+PyTorch and HIP versions. On gfx950 in bf16, the split runs at all of them
+by default, wherever the latent image has at least as many positions as there
+are ranks.
+
+On another gfx950 setup, the accelerator test
+`test_vae_mid_attention_split_bitwise.py` repeats both checks. To check
+another arch, add it to `_ARCHS_SPLITTING_MID_BLOCK_ATTENTION` and run this test.
 
 ```bash
 xdit --model FLUX.1-dev \

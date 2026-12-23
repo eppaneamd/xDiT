@@ -2,7 +2,7 @@
 
 DistVAE owns adapter selection, tile planning, and tile distribution algorithms. These tests
 cover only the xDiT policy that discovers VAEs, selects its runtime group, forwards CLI settings,
-and presents decode failures.
+splits the 2D adapter's mid-block attention, and presents decode failures.
 """
 
 from types import SimpleNamespace
@@ -260,6 +260,7 @@ def test_parallel_setup_adapts_runtime_group_for_distvae():
     device_group = object()
     coordinator = SimpleNamespace(
         device_group=device_group,
+        cpu_group=object(),
         rank_in_group=1,
         world_size=3,
         ranks=[4, 7, 9],
@@ -272,6 +273,8 @@ def test_parallel_setup_adapts_runtime_group_for_distvae():
         mock.patch.object(vae_manager, "get_vae_parallel_group", return_value=coordinator),
         mock.patch.object(torch.distributed, "get_world_size", return_value=3),
         mock.patch.object(torch.distributed, "get_rank", return_value=1),
+        # The ranks agree whether to split the 2D adapter's mid-block attention.
+        mock.patch.object(torch.distributed, "all_reduce"),
         mock.patch.object(
             vae_manager.vae_tiling,
             "supports_tile_parallel",
@@ -322,6 +325,52 @@ def test_parallel_setup_asks_for_tiling_when_only_whole_tiles_can_be_distributed
         runner._vae_manager.setup_parallel_vae([untiled])
 
     parallelize_decoder.assert_not_called()
+
+
+# (arch, VAE dtype, DistVAE's decoder adapter) and whether the mid-block attention is split.
+MID_BLOCK_SPLITS = [
+    (("gfx950:sramecc+:xnack-", torch.bfloat16, "DecoderAdapter"), True),
+    (("gfx942:sramecc+:xnack-", torch.bfloat16, "DecoderAdapter"), False),
+    (("", torch.bfloat16, "DecoderAdapter"), False),
+    (("gfx950:sramecc+:xnack-", torch.float32, "DecoderAdapter"), False),
+    # The causal adapters replace their mid block's attentions with their own; the 2D adapter keeps diffusers'.
+    (("gfx950:sramecc+:xnack-", torch.bfloat16, "WanDecoderAdapter"), False),
+]
+
+
+@pytest.mark.parametrize(("path", "split"), MID_BLOCK_SPLITS)
+def test_parallel_setup_splits_the_mid_block_attention_on_the_measured_archs_in_bf16(path, split):
+    from diffusers.models.autoencoders.vae import Decoder
+
+    from xfuser.model_executor.layers.vae_mid_attention_split import MidBlockAttentionSplit
+
+    arch, dtype, adapter = path
+    torch.manual_seed(0)
+    decoder = Decoder(in_channels=4, block_out_channels=(32,), norm_num_groups=8).to(dtype)
+    context = ParallelContext(group=None, rank=0, world_size=2, patch_dim=-2)
+    vae = SimpleNamespace(dtype=dtype, decoder=SimpleNamespace(decoder=decoder, parallel_context=context))
+    coordinator = SimpleNamespace(
+        device_group=object(), cpu_group=object(), rank_in_group=0, world_size=2, ranks=[0, 1]
+    )
+    runner = _runner(use_parallel_vae=True)
+
+    with (
+        mock.patch.object(vae_manager, "get_vae_parallel_group", return_value=coordinator),
+        mock.patch.object(vae_manager, "device_arch", return_value=arch),
+        mock.patch.object(vae_manager.vae_tiling, "supports_tile_parallel", return_value=False),
+        mock.patch.object(vae_manager.vae_parallel, "parallelize_decoder", return_value=adapter),
+        mock.patch.object(vae_manager.vae_parallel, "parallelize_encoder", return_value="EncoderAdapter"),
+        mock.patch.object(torch.distributed, "all_reduce") as all_reduce,
+    ):
+        runner._vae_manager.setup_parallel_vae([vae])
+
+    assert isinstance(decoder.mid_block.attentions[0].processor, MidBlockAttentionSplit) is split
+    # Every rank of the VAE group takes part in the agreement after the 2D adapter, whatever its own answer.
+    if adapter == "DecoderAdapter":
+        all_reduce.assert_called_once()
+        assert all_reduce.call_args.kwargs == {"op": torch.distributed.ReduceOp.MIN, "group": coordinator.cpu_group}
+    else:
+        all_reduce.assert_not_called()
 
 
 def test_tile_overlap_is_applied_through_distvae():
