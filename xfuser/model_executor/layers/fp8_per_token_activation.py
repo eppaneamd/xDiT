@@ -92,6 +92,9 @@ def _rows(t: torch.Tensor) -> torch.Tensor:
 def _fp8_per_token_activation(
     x: torch.Tensor, swiglu: bool, other: Optional[torch.Tensor] = None, prefix: Optional[torch.Tensor] = None
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """FP8 codes [rows, P + H] and fp32 scales [rows, 1] of ``cat([prefix, y], -1)`` with ``y`` ``silu(x) * other``, or
+    without ``swiglu`` ``gelu(x + other, approximate="tanh")``. bf16 ``x`` [..., H], ``other`` like ``x`` or a bias [H],
+    ``prefix`` [..., P]."""
     x = _rows(x)
     rows, h = x.shape
     bias = other is not None and not swiglu
@@ -127,15 +130,3 @@ def _(x, swiglu, other=None, prefix=None):
     rows = math.prod(x.shape[:-1])  # Size.numel() would fix a dynamic row count, and with it the caller's graph
     k = x.shape[-1] + (0 if prefix is None else prefix.shape[-1])
     return x.new_empty((rows, k), dtype=FP8_DTYPE), x.new_empty((rows, 1), dtype=torch.float32)
-
-
-def activation_fp8(
-    x: torch.Tensor,
-    swiglu: bool,
-    other: Optional[torch.Tensor] = None,
-    prefix: Optional[torch.Tensor] = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """FP8 codes [rows, P + H] and fp32 scales [rows, 1] of ``cat([prefix, y], -1)`` with ``y`` ``silu(x) * other``, or
-    without ``swiglu`` ``gelu(x + other, approximate="tanh")``. bf16 ``x`` [..., H], ``other`` like ``x`` or a bias [H],
-    ``prefix`` [..., P]."""
-    return torch.ops.xfuser.fp8_per_token_activation(x, swiglu, other, prefix)

@@ -9,9 +9,11 @@ from diffusers.models.transformers.transformer_flux2 import Flux2FeedForward
 from xfuser.compile import shared_fp8_inputs
 from xfuser.core.utils.runner_utils import aiter_fp8_per_token_reason, quantize_linear_layers_to_fp8_per_token
 from xfuser.model_executor.layers import fp8_per_token_activation, fp8_per_token_linear
-from xfuser.model_executor.layers.fp8_per_token_activation import FP8_DTYPE, activation_fp8
+from xfuser.model_executor.layers.fp8_per_token_activation import FP8_DTYPE
 
 pytestmark = pytest.mark.rocm
+
+activation_fp8 = torch.ops.xfuser.fp8_per_token_activation
 
 
 @pytest.fixture(scope="module", autouse=True)

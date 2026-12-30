@@ -14,8 +14,7 @@ from operator import getitem
 import torch
 import torch.nn.functional as F
 from torch._inductor.custom_graph_pass import CustomGraphPass, get_hash_for_files
-from torch._inductor.pattern_matcher import fwd_only
-from torch._subclasses import FakeTensorMode
+from torch._inductor.pattern_matcher import fwd_only, fx_to_pattern, is_match
 
 from xfuser.logger import init_logger
 from xfuser.model_executor.layers import fp8_per_token_activation, fp8_per_token_linear  # registers the ops
@@ -57,27 +56,12 @@ def _convert(graph: torch.fx.Graph, op, args: tuple) -> tuple[torch.fx.Node, ...
 
 
 def _activations() -> dict:
-    """Each activation the kernel computes, in the graph Inductor makes of it: {swiglu: (output node, input nodes)}."""
-    calls = {False: (lambda x: F.gelu(x, approximate="tanh"), 1), True: (lambda x, other: F.silu(x) * other, 2)}
-    with FakeTensorMode(), torch.no_grad():
-        graphs = {
-            swiglu: fwd_only(call, [torch.empty(1, 2, 16, dtype=torch.bfloat16) for _ in range(n)]).graph
-            for swiglu, (call, n) in calls.items()
-        }
-    return {k: (g.output_node().args[0], g.find_nodes(op="placeholder")) for k, g in graphs.items()}
-
-
-def _computes(node, pattern, inputs: dict) -> bool:
-    """Whether ``node`` computes what ``pattern`` does; ``inputs`` then maps the pattern's placeholders to nodes."""
-    if not isinstance(node, torch.fx.Node) or not isinstance(pattern, torch.fx.Node):
-        return type(node) is type(pattern) and node == pattern
-    if pattern.op == "placeholder":
-        return inputs.setdefault(pattern, node) is node
-    return (
-        (node.op, node.target, node.kwargs) == (pattern.op, pattern.target, pattern.kwargs)
-        and len(node.args) == len(pattern.args)
-        and all(_computes(n, p, inputs) for n, p in zip(node.args, pattern.args))
-    )
+    """Each activation the kernel computes, as a pattern of the graph Inductor makes of it: {swiglu: pattern}."""
+    x, other = torch.zeros(2, 1, 16, dtype=torch.bfloat16)
+    return {
+        False: fx_to_pattern(fwd_only(lambda x: F.gelu(x, approximate="tanh"), [x])),
+        True: fx_to_pattern(fwd_only(lambda x, other: F.silu(x) * other, [x, other])),
+    }
 
 
 def _source(x: torch.fx.Node) -> torch.fx.Node:
@@ -134,17 +118,16 @@ class SharedFP8Inputs(CustomGraphPass):
         if y.target is torch.ops.aten.cat.default and len(y.users) == 1 and len(y.args[0]) == 2:
             if y.args[1:] in ((-1,), (y.meta["val"].dim() - 1,)):
                 prefix, y = y.args[0]
-                y = _source(y)
-        for swiglu, (pattern, placeholders) in self.activations.items():
-            inputs = {}
-            if len(y.users) != 1 or not _computes(y, pattern, inputs):
+        for swiglu, pattern in self.activations.items():
+            match = pattern.match(y)
+            if len(y.users) != 1 or not is_match(match):
                 continue
-            tensors = [inputs[p] for p in placeholders]
+            x, other = match.kwargs["x"], match.kwargs.get("other")
             if not swiglu:
-                tensors = _without_bias(tensors[0])
-            elif tensors[0].meta["val"].shape != tensors[1].meta["val"].shape:
+                x, other = _without_bias(x)
+            elif x.meta["val"].shape != other.meta["val"].shape:
                 return None
-            return tensors[0], swiglu, tensors[1], prefix
+            return x, swiglu, other, prefix
         return None
 
     def uuid(self) -> bytes:

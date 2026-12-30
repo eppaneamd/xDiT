@@ -159,6 +159,18 @@ def _gelu_of_two_rows(y, bias, before, *w):
     return _linear(F.gelu(y[None] + before, approximate="tanh"), *w)
 
 
+def _gelu_of_a_scaled_bias(y, bias, before, *w):
+    return _linear(F.gelu(torch.add(y, bias, alpha=2), approximate="tanh"), *w)
+
+
+def _gelu_of_a_shifted_input(y, bias, before, *w):
+    return _linear(F.gelu(y + 1, approximate="tanh"), *w)
+
+
+def _gelu_after_two_columns(y, bias, before, *w):
+    return _linear(torch.cat([before[0], before[0], F.gelu(y, approximate="tanh")], dim=1), *w)
+
+
 def _swiglu(y, bias, before, weight, scale):
     gate, value = y.view(1, 6, K).chunk(2, dim=-1)
     return _linear(F.silu(gate) * value, weight[:, : K // 2], scale)
@@ -222,6 +234,9 @@ def _activations_stacked(y, bias, before, *w):
         (_gelu_without_bias, K, (False, False, 0)),
         (_gelu_after_columns, 2 * K, (False, True, K)),
         (_gelu_of_two_rows, K, (False, False, 0)),
+        (_gelu_of_a_scaled_bias, K, (False, False, 0)),
+        (_gelu_of_a_shifted_input, K, (False, False, 0)),
+        (_gelu_after_two_columns, 3 * K, None),
         (_swiglu, K, (True, False, 0)),
         (_swiglu_after_columns, 2 * K, (True, False, K)),
         (_exact_gelu, K, None),
@@ -251,7 +266,18 @@ def test_a_gemm_that_reads_an_activation_takes_its_codes_from_one_kernel(convert
     assert merged == ([] if kernel is None else [kernel])
     for a, e in zip(*((r if isinstance(r, (tuple, list)) else (r,)) for r in (actual, expected))):
         assert (a - e).float().norm() < 0.02 * e.float().norm()
-    assert all("val" in node.meta for node in traced.graph.nodes if node.op == "call_function")
+    assert all("val" in node.meta and node.users for node in traced.graph.nodes if node.op == "call_function")
+
+
+@pytest.mark.parametrize("rows", [6, 0])
+@pytest.mark.parametrize(
+    "swiglu, other, prefix", [(False, None, None), (False, (K,), (1, 6, N)), (True, (1, 6, K), (1, 6, N))]
+)
+def test_the_op_returns_the_shapes_its_fake_gives(merged, swiglu, other, prefix, rows):
+    x, other, prefix = (s and torch.zeros(s, dtype=torch.bfloat16) for s in ((1, 6, K), other, prefix))
+    x, other, prefix = (t if t is None or t.dim() == 1 else t[:, :rows] for t in (x, other, prefix))
+    op = torch.ops.xfuser.fp8_per_token_activation.default
+    torch.library.opcheck(op, (x, swiglu, other, prefix), test_utils="test_faketensor")
 
 
 @pytest.mark.parametrize("weight_dtype, count", [(FP8, 1), (torch.float8_e5m2, 0)])
