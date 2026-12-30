@@ -62,6 +62,7 @@ def test_each_stage_gets_its_backend_and_the_joint_stage_marks_the_prompt(monkey
     monkeypatch.setattr(transformer_flux3, "get_runtime_state", lambda: runtime)
     monkeypatch.setattr(transformer_flux3, "get_sequence_parallel_world_size", lambda: 1)
     monkeypatch.setattr(transformer_flux3, "get_sequence_parallel_rank", lambda: 0)
+    monkeypatch.setattr(transformer_flux3, "get_classifier_free_guidance_world_size", lambda: 1)
     monkeypatch.setattr(transformer_flux3, "USP", usp)
     # One rank and no pad: gathering is the identity, and there is no process group to ask.
     monkeypatch.setattr(transformer_flux3, "gather_and_unpad", lambda x, pad, dim: x)

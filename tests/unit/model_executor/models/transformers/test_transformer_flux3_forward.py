@@ -1,8 +1,8 @@
 """What the FLUX.3 transformer computes once per call, and how a rank gets its joint chunk.
 
-The text and the references run at timestep 0, so a call's steps share their conditioning and,
-while the text stream runs whole on every rank, the text blocks' output. Each step's output must
-stay what it is when the step computes everything again: the same call with the per-call
+The text and the references run at timestep 0, so a call's steps share their conditioning and their
+blocks' output, and the branches of sequential guidance share a step's image blocks. Each step's
+output must stay what it is when the step computes everything again: the same call with the per-call
 constants released before each step. With the text on every rank, a rank's joint chunk takes the
 previous rank's last image rows instead of the gathered image, and must equal the gathered one.
 
@@ -57,9 +57,10 @@ def _sdpa(query, key, value, **kwargs):
 
 
 @pytest.fixture
-def rank(monkeypatch):
-    """Rank 1 of 2: replicated text, sharded image. Records each gather's dim."""
-    world = 2
+def rank(monkeypatch, request):
+    """The last rank of 2 (a test may ask for another size): replicated text, sharded image. One rank
+    runs every guidance branch. Records each gather's dim."""
+    world = getattr(request, "param", 2)
     runtime = SimpleNamespace(
         get_cross_attention_backend=lambda: None, increment_step_counter=lambda: None, step_counter=None
     )
@@ -72,7 +73,8 @@ def rank(monkeypatch):
 
     monkeypatch.setattr(transformer_flux3, "get_runtime_state", lambda: runtime)
     monkeypatch.setattr(transformer_flux3, "get_sequence_parallel_world_size", lambda: world)
-    monkeypatch.setattr(transformer_flux3, "get_sequence_parallel_rank", lambda: 1)
+    monkeypatch.setattr(transformer_flux3, "get_sequence_parallel_rank", lambda: world - 1)
+    monkeypatch.setattr(transformer_flux3, "get_classifier_free_guidance_world_size", lambda: 1)
     monkeypatch.setattr(transformer_flux3, "USP", _sdpa)
     monkeypatch.setattr(transformer_flux3, "attention", _sdpa)
     monkeypatch.setattr(transformer_flux3, "gather_and_unpad", gather_and_unpad)
@@ -88,7 +90,8 @@ def _call(
     flow_map=False, references=False, negative=False, seed=1, text_len=TEXT_LEN, image_grid=IMAGE_GRID, steps=STEPS
 ):
     """The forwards of one pipeline call: the same prompt embeddings and ids on every step, new
-    latents and timestep; under sequential CFG, the prompt's and the negative prompt's in turn."""
+    latents and timestep; under sequential CFG, the prompt's and the negative prompt's in turn, with the
+    step's latents and timestep in both."""
     generator = torch.Generator().manual_seed(seed)
     image_len = image_grid[0] * image_grid[1]
     prompts = [(torch.randn(1, text_len, 12, generator=generator), _txt_ids(text_len))]
@@ -104,30 +107,35 @@ def _call(
     forwards = []
     for step in range(steps):
         latents = torch.randn(1, image_len, 8, generator=generator)
+        times = {"timestep": torch.tensor([1.0 - step / steps])}
+        if flow_map:
+            times["target_timestep"] = torch.tensor([1.0 - (step + 1) / steps])
         for prompt_embeds, txt_ids in prompts:
             forward = {
                 "hidden_states": latents,
                 "encoder_hidden_states": prompt_embeds,
-                "timestep": torch.tensor([1.0 - step / steps]),
                 "img_ids": img_ids,
                 "txt_ids": txt_ids,
+                **times,
                 **reference,
             }
-            if flow_map:
-                forward["target_timestep"] = torch.tensor([1.0 - (step + 1) / steps])
             forwards.append(forward)
     return forwards
 
 
 def _run(wrapper, forwards, release_every_step, release_at_end=True):
-    """Each forward's output, and how often the first text block and the timestep embedder ran.
+    """Each forward's output, and how often each mode's first block and the timestep embedder ran.
     The runner releases the per-call constants after each call."""
-    counts = {"txt": 0, "timestep_embedder": 0}
+    modules = {
+        "txt": wrapper.txt_mode_blocks[0],
+        "image": wrapper.mode_blocks["image"][0],
+        "image_cond": wrapper.mode_blocks["image_cond"][0],
+        "timestep_embedder": wrapper.timestep_embedder,
+    }
+    counts = dict.fromkeys(modules, 0)
     handles = [
-        wrapper.txt_mode_blocks[0].register_forward_hook(lambda *_: counts.__setitem__("txt", counts["txt"] + 1)),
-        wrapper.timestep_embedder.register_forward_hook(
-            lambda *_: counts.__setitem__("timestep_embedder", counts["timestep_embedder"] + 1)
-        ),
+        module.register_forward_hook(lambda *_, name=name: counts.__setitem__(name, counts[name] + 1))
+        for name, module in modules.items()
     ]
     outputs = []
     with torch.no_grad():
@@ -142,23 +150,92 @@ def _run(wrapper, forwards, release_every_step, release_at_end=True):
     return outputs, counts
 
 
-@pytest.mark.parametrize(
-    ("references", "negative"),
-    [(False, False), (False, True), (True, False)],
-    ids=["one prompt", "sequential CFG", "references"],
-)
-def test_a_call_runs_its_text_blocks_and_timestep_zero_conditioning_once_per_prompt(rank, references, negative):
+@pytest.mark.parametrize("rank", [2, 1], indirect=True, ids=["2 ranks", "1 rank"])
+@pytest.mark.parametrize("text", ["replicated text", "sharded text"])
+@pytest.mark.parametrize("references", [False, True], ids=["no references", "references"])
+@pytest.mark.parametrize("negative", [False, True], ids=["one prompt", "sequential CFG"])
+def test_a_call_runs_each_modes_blocks_once_per_distinct_input(rank, text, references, negative):
     wrapper = _wrapper()
+    if text == "sharded text":
+        wrapper.replicate_text_max_tokens = 0
     forwards = _call(references=references, negative=negative)
     prompts = 2 if negative else 1
 
     expected, every_step = _run(wrapper, forwards, release_every_step=True)
     actual, once = _run(wrapper, forwards, release_every_step=False)
 
-    assert every_step == {"txt": len(forwards), "timestep_embedder": 2 * len(forwards)}
-    assert once == {"txt": prompts, "timestep_embedder": len(forwards) + prompts}
-    for step, (a, e) in enumerate(zip(actual, expected)):
-        assert torch.equal(a, e), f"forward {step}"
+    n = len(forwards)
+    assert every_step == {"txt": n, "image": n, "image_cond": n * references, "timestep_embedder": 2 * n}
+    assert once == {
+        "txt": prompts,
+        "image": STEPS,
+        "image_cond": int(references),
+        "timestep_embedder": n + prompts,
+    }
+    for index, (a, e) in enumerate(zip(actual, expected)):
+        assert torch.equal(a, e), f"forward {index}"
+
+
+def test_the_image_output_is_kept_for_one_step_and_only_where_a_rank_runs_both_branches(rank, monkeypatch):
+    monkeypatch.setattr(transformer_flux3, "get_classifier_free_guidance_world_size", lambda: 2)
+    wrapper = _wrapper()
+
+    _run(wrapper, _call(), release_every_step=False, release_at_end=False)
+
+    assert not wrapper._latest_outputs._entries
+    wrapper.release_step_constants()
+    monkeypatch.setattr(transformer_flux3, "get_classifier_free_guidance_world_size", lambda: 1)
+    _run(wrapper, _call(negative=True), release_every_step=False, release_at_end=False)
+    assert [len(entries) for entries in wrapper._latest_outputs._entries.values()] == [1], "the last step's output"
+    wrapper.release_step_constants()
+    assert not wrapper._latest_outputs._entries
+
+
+def test_a_second_calls_references_replace_the_firsts(rank):
+    # The runner releases what it keeps after the last prompt of a list.
+    wrapper = _wrapper()
+    for seed in (1, 2):
+        _run(wrapper, _call(references=True, seed=seed), release_every_step=False, release_at_end=False)
+
+    assert len(wrapper._latest_outputs._entries["image_cond.output.True"]) == 1
+
+
+@pytest.mark.parametrize(
+    ("mode", "changed"),
+    [
+        ("txt", "encoder_hidden_states"),
+        ("txt", "txt_ids"),
+        ("image", "hidden_states"),
+        ("image", "timestep"),
+        ("image", "img_ids"),
+        ("image_cond", "image_cond_hidden_states"),
+        ("image_cond", "image_cond_ids"),
+    ],
+)
+def test_a_forward_with_one_changed_input_runs_the_modes_blocks_again(rank, mode, changed):
+    wrapper = _wrapper()
+    first = _call(references=True, steps=1)[0]
+    forwards = [first, {**first, changed: first[changed] + 0.5}]
+
+    expected, _ = _run(wrapper, forwards, release_every_step=True)
+    actual, counts = _run(wrapper, forwards, release_every_step=False)
+
+    assert counts[mode] == 2
+    assert all(torch.equal(a, e) for a, e in zip(actual, expected))
+
+
+def test_branches_that_need_the_image_whole_and_sharded_each_run_its_blocks(rank, exchanges):
+    # The prompt's joint sequence takes the halo; the negative prompt's needs an SP pad, so the gathered image.
+    wrapper = _wrapper()
+    forwards = _call(negative=True, text_len=HALO_TEXT_LEN, image_grid=HALO_IMAGE_GRID)
+
+    expected, _ = _run(wrapper, forwards, release_every_step=True)
+    exchanges.clear()
+    actual, counts = _run(wrapper, forwards, release_every_step=False)
+
+    assert len(exchanges) == STEPS
+    assert counts["image"] == len(forwards)
+    assert all(torch.equal(a, e) for a, e in zip(actual, expected))
 
 
 def test_a_call_with_new_prompt_embeddings_computes_its_constants_again_unreleased(rank):
@@ -238,8 +315,8 @@ def test_a_grid_change_within_a_call_takes_the_new_grids_tables(rank, exchanges,
         assert torch.equal(a, e), f"forward {step}"
 
 
-@pytest.mark.parametrize("reason", ["flow map", "schedule", "fsdp", "group offloading", "sharded text"])
-def test_the_text_blocks_run_on_every_step_when_their_inputs_can_vary(rank, monkeypatch, reason):
+@pytest.mark.parametrize("reason", ["flow map", "schedule", "fsdp", "group offloading"])
+def test_blocks_whose_output_or_weight_order_can_vary_run_on_every_forward(rank, monkeypatch, reason):
     wrapper = _wrapper(flow_map=reason == "flow map")
     if reason == "schedule":
         rank.runtime.step_counter = torch.tensor(0)
@@ -252,14 +329,17 @@ def test_the_text_blocks_run_on_every_step_when_their_inputs_can_vary(rank, monk
         apply_group_offloading(
             wrapper, onload_device=torch.device("cpu"), offload_type="block_level", num_blocks_per_group=1
         )
-    elif reason == "sharded text":
-        wrapper.replicate_text_max_tokens = TEXT_LEN - 1
-    forwards = _call(flow_map=reason == "flow map")
+    # A distilled model has no guidance.
+    forwards = _call(flow_map=reason == "flow map", references=True, negative=reason != "flow map")
 
     expected, _ = _run(wrapper, forwards, release_every_step=True)
     actual, counts = _run(wrapper, forwards, release_every_step=False)
 
-    assert counts["txt"] == len(forwards)
+    every = len(forwards)
+    # Block-level offloading hooks the blocks of the transformer's own lists. The image and reference lists sit
+    # in a ModuleDict, whose weights move with the whole transformer.
+    image, image_cond = (STEPS, 1) if reason == "group offloading" else (every, every)
+    assert (counts["txt"], counts["image"], counts["image_cond"]) == (every, image, image_cond)
     assert all(torch.equal(a, e) for a, e in zip(actual, expected))
     if reason == "flow map":
         assert counts["timestep_embedder"] == 2 * len(forwards), "the target timestep moves the zero embedding"
@@ -342,12 +422,13 @@ def test_each_path_that_engages_logs_one_info_line_from_the_primary_rank(
     _run(_wrapper(), _call(text_len=HALO_TEXT_LEN, image_grid=HALO_IMAGE_GRID), release_every_step=False)
 
     engaged = [
-        (logging.INFO, "FLUX.3 runs its text blocks on a call's first step; its later steps reuse their output."),
+        (logging.INFO, "FLUX.3 reuses its txt blocks' output where their inputs repeat."),
         (
             logging.INFO,
             "FLUX.3 builds each SP rank's joint chunk for 4 text and 8 image tokens from its image shard and the "
             "previous rank's last image rows, without gathering the image: 0, 2 rows on SP ranks 0 to 1.",
         ),
+        (logging.INFO, "FLUX.3 reuses its image blocks' output where their inputs repeat."),
     ]
     assert flux3_logs() == (engaged if primary else [])
 

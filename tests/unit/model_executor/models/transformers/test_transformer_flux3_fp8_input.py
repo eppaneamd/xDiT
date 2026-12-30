@@ -108,6 +108,7 @@ def flux3(monkeypatch):
     monkeypatch.setattr(transformer_flux3, "get_runtime_state", lambda: runtime)
     monkeypatch.setattr(transformer_flux3, "get_sequence_parallel_world_size", lambda: 1)
     monkeypatch.setattr(transformer_flux3, "get_sequence_parallel_rank", lambda: 0)
+    monkeypatch.setattr(transformer_flux3, "get_classifier_free_guidance_world_size", lambda: 1)
     monkeypatch.setattr(transformer_flux3, "USP", _usp)
     monkeypatch.setattr(transformer_flux3, "gather_and_unpad", lambda x, pad, dim: x)
     monkeypatch.setattr(fp8_per_token_linear, "_quantize_rows", lambda: quantize)
