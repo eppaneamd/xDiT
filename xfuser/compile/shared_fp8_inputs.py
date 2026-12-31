@@ -1,19 +1,23 @@
-"""One FP8 conversion for an input that several per-token FP8 GEMMs read.
+"""A post-grad pass over the FP8 conversions of the per-token FP8 GEMMs' inputs.
 
-``xfuser::fp8_per_token_gemm`` converts its bf16 input to FP8 codes and row scales itself, so a
-compiled attention converts the same rows once each for Q, K and V. Inductor runs no common
-subexpression elimination on inference graphs, and could not look into the op if it did. This
-post-grad pass gives such GEMMs one ``xfuser::fp8_per_token_quantize`` of their input. The codes and
-scales are the ones each GEMM computes, so every output stays bit for bit the same.
+``xfuser::fp8_per_token_gemm`` converts its bf16 input to FP8 codes and row scales itself. In a compiled model that
+leaves two things to save, which Inductor cannot see, since it does not look into the op:
+
+- An attention converts the same rows once each for Q, K and V. Such GEMMs get one ``xfuser::fp8_per_token_quantize``
+  of their input. The codes and scales are the ones each GEMM computes, so every output stays bit for bit the same.
+- One kernel writes a feed-forward's activation in bf16 and the next converts it. Where a GEMM alone reads a GELU or a
+  SwiGLU, one ``xfuser::fp8_per_token_activation`` computes both.
 """
 
 from operator import getitem
 
 import torch
+import torch.nn.functional as F
 from torch._inductor.custom_graph_pass import CustomGraphPass, get_hash_for_files
+from torch._inductor.pattern_matcher import fwd_only, fx_to_pattern, is_match
 
 from xfuser.logger import init_logger
-from xfuser.model_executor.layers import fp8_per_token_linear  # registers the two ops
+from xfuser.model_executor.layers import fp8_per_token_activation, fp8_per_token_linear  # registers the ops
 
 logger = init_logger(__name__)
 
@@ -39,34 +43,96 @@ def _take_codes(graph: torch.fx.Graph, gemm: torch.fx.Node, codes: torch.fx.Node
     graph.erase_node(gemm)
 
 
+def _convert(graph: torch.fx.Graph, op, args: tuple) -> tuple[torch.fx.Node, ...]:
+    """The codes and row scales that a new call of ``op`` returns, with the values the passes after this one read."""
+    values = [a.meta["val"] if isinstance(a, torch.fx.Node) else a for a in args]
+    converted = graph.call_function(op, args)
+    with values[0].fake_mode:
+        converted.meta["val"] = op(*values)
+    parts = tuple(graph.call_function(getitem, (converted, i)) for i in range(2))
+    for part, value in zip(parts, converted.meta["val"]):
+        part.meta["val"] = value
+    return parts
+
+
+def _activations() -> dict:
+    """Each activation the kernel computes, as a pattern of the graph Inductor makes of it: {swiglu: pattern}."""
+    x, other = torch.zeros(2, 1, 16, dtype=torch.bfloat16)
+    return {
+        False: fx_to_pattern(fwd_only(lambda x: F.gelu(x, approximate="tanh"), [x])),
+        True: fx_to_pattern(fwd_only(lambda x, other: F.silu(x) * other, [x, other])),
+    }
+
+
+def _source(x: torch.fx.Node) -> torch.fx.Node:
+    """What ``x`` views with its rows as they are, if nothing else reads it; else the last such view."""
+    width = x.meta["val"].shape[-1]
+    while len(x.users) == 1 and x.op == "call_function" and x.target in _VIEWS:
+        if x.args[0].meta["val"].shape[-1] != width:
+            break
+        x = x.args[0]
+    return x
+
+
+def _without_bias(x: torch.fx.Node) -> tuple[torch.fx.Node, torch.fx.Node | None]:
+    """(y, bias) where ``x`` holds the rows of ``y + bias``; else (x, None)."""
+    total = _source(x)
+    if total.target is torch.ops.aten.add.Tensor and not total.kwargs:
+        y, bias = total.args
+        if isinstance(bias, torch.fx.Node) and bias.meta["val"].shape == y.meta["val"].shape[-1:]:
+            return y, bias
+    return x, None
+
+
 class SharedFP8Inputs(CustomGraphPass):
+    def __init__(self):
+        self.activations = _activations() if fp8_per_token_activation.available() else {}
+
     def __call__(self, graph: torch.fx.Graph) -> None:
-        gemm = torch.ops.xfuser.fp8_per_token_gemm.default
-        quantize = torch.ops.xfuser.fp8_per_token_quantize.default
         readers = {}
-        for node in graph.find_nodes(op="call_function", target=gemm):
+        for node in graph.find_nodes(op="call_function", target=torch.ops.xfuser.fp8_per_token_gemm.default):
             if len(node.args) > 3 and node.args[3] is not None or node.kwargs:
                 continue  # its input is converted already
             dtype = node.args[1].meta["val"].dtype
             readers.setdefault((*_rows_of(node.args[0]), dtype), []).append(node)
         for (_, _, dtype), gemms in readers.items():
-            if len(gemms) < 2:
-                continue
             x = gemms[0].args[0]
+            if len(gemms) > 1:
+                op, args = torch.ops.xfuser.fp8_per_token_quantize.default, (x, dtype)
+            else:
+                op, args = torch.ops.xfuser.fp8_per_token_activation.default, self._activation(x, dtype)
+            if args is None:
+                continue
             with graph.inserting_before(gemms[0]):
-                converted = graph.call_function(quantize, (x, dtype))
-                parts = [graph.call_function(getitem, (converted, i)) for i in range(2)]
-            fake = x.meta["val"]
-            with fake.fake_mode:
-                converted.meta["val"] = quantize(fake, dtype)
-            for part, value in zip(parts, converted.meta["val"]):
-                part.meta["val"] = value
+                parts = _convert(graph, op, args)
             for node in gemms:
                 _take_codes(graph, node, *parts)
+        graph.eliminate_dead_code()
+
+    def _activation(self, x: torch.fx.Node, dtype: torch.dtype) -> tuple | None:
+        """`fp8_per_token_activation`'s arguments for the rows ``x`` holds, or None where they are no activation, alone
+        or after other columns (a single-stream block's attention output)."""
+        if dtype != fp8_per_token_activation.FP8_DTYPE:
+            return None
+        y, prefix = _source(x), None
+        if y.target is torch.ops.aten.cat.default and len(y.users) == 1 and len(y.args[0]) == 2:
+            if y.args[1:] in ((-1,), (y.meta["val"].dim() - 1,)):
+                prefix, y = y.args[0]
+        for swiglu, pattern in self.activations.items():
+            match = pattern.match(y)
+            if len(y.users) != 1 or not is_match(match):
+                continue
+            x, other = match.kwargs["x"], match.kwargs.get("other")
+            if not swiglu:
+                x, other = _without_bias(x)
+            elif x.meta["val"].shape != other.meta["val"].shape:
+                return None
+            return x, swiglu, other, prefix
+        return None
 
     def uuid(self) -> bytes:
         # Inductor's cache of compiled graphs stays usable under the pass, and drops them when it changes.
-        return get_hash_for_files((__file__, fp8_per_token_linear.__file__))
+        return get_hash_for_files((__file__, fp8_per_token_activation.__file__, fp8_per_token_linear.__file__))
 
 
 def install() -> None:
