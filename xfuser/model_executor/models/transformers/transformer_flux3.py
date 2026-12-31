@@ -18,6 +18,7 @@ from diffusers.models.transformers.transformer_flux3 import (
 
 from xfuser.core.attention.spec import EXACT_KV_TOKENS_KEY, EXACT_Q_TOKENS_KEY
 from xfuser.core.distributed import (
+    get_classifier_free_guidance_world_size,
     get_runtime_state,
     get_sequence_parallel_rank,
     get_sequence_parallel_world_size,
@@ -430,8 +431,10 @@ class xFuserFlux3Transformer2DWrapper(Flux3Transformer2DModel):
     The text and the references run at timestep 0, so a call's steps share their
     conditioning, and the steps share the RoPE tables of the call's ids. Each is
     computed on the call's first step, once per CFG branch, and reused by its later
-    steps. So is the output of a replicated text stream, unless something makes it
-    differ between steps (``_text_stream_varies``).
+    steps. A mode's blocks attend that mode alone, so their output is reused too where a
+    forward gives them the same inputs (``_reuse_mode_blocks``): the text's by a prompt's
+    later steps, the references' by a call's later forwards, and the image's by a step's
+    second branch where one rank runs both. ``_mode_output_varies`` names what rules it out.
     """
 
     # Measured on 8x MI350X at 1024² (u8): replicating 80 or 400 text tokens saves about
@@ -459,16 +462,19 @@ class xFuserFlux3Transformer2DWrapper(Flux3Transformer2DModel):
             for block in blocks:
                 block.attn.processor = processor
         register_fp8_comms_eligible_modules(self, flux3_attn_modules(self))
-        # The RoPE tables and modulations every compiled block of a step reads, and the
-        # RoPE tables (float64, many small kernels) and text projection of a call's ids and
-        # prompt embeddings, which its steps share.
+        # The RoPE tables and modulations every compiled block of a step reads, and what a call's
+        # steps share: the RoPE tables of its ids (float64, many small kernels), its text projection
+        # and its text blocks' output, each for up to two prompts. Of the image and reference blocks,
+        # whose output is large, only the latest is kept: both branches of a step share it.
         self._block_inputs = StaticBlockInputs()
         self._step_constants = PerCallCache()
+        self._latest_outputs = PerCallCache(entries_per_name=1)
 
     def release_step_constants(self) -> None:
-        """Drop the per-call cache, and with it the prompt embeddings and ids it holds, and the
-        tensors the block inputs last copied."""
+        """Drop the per-call caches, and with them the call's inputs and block outputs they hold, and
+        the tensors the block inputs last copied."""
         self._step_constants.clear()
+        self._latest_outputs.clear()
         self._block_inputs.forget_sources()
 
     def _modulation(self, name: str, mod_row: torch.Tensor, seq_len: int) -> torch.Tensor:
@@ -536,21 +542,21 @@ class xFuserFlux3Transformer2DWrapper(Flux3Transformer2DModel):
             return compute(prompt_embeds)
         return self._step_constants("zero_temb", prompt_embeds, compute)
 
-    def _text_stream_varies(self, target_timestep: Optional[torch.Tensor]) -> Optional[str]:
-        """Why a replicated text stream's blocks must run on every step, or None when every
-        step gives them the same inputs: the call's text projection, RoPE and conditioning."""
-        if target_timestep is not None:
-            return "the target timestep conditions the text"
+    def _mode_output_varies(self, blocks: torch.nn.ModuleList) -> Optional[str]:
+        """Why a mode's blocks must run on every forward, or None when their output depends only on
+        the mode's tokens, ids and timestep."""
+        if self.config.flow_map:
+            return "the target timestep conditions them"
         if getattr(get_runtime_state(), "step_counter", None) is not None:
             return "a per-step schedule or attention backend reads the step"
-        blocks = [getattr(b, "_orig_mod", b) for b in self.txt_mode_blocks]
+        blocks = [getattr(b, "_orig_mod", b) for b in blocks]
         if any(isinstance(b, _FSDP_MODULES) for b in blocks):
             # FSDP gathers each block's weights as it runs and prefetches the next ones.
-            return "FSDP shards the text blocks"
+            return "FSDP shards them"
         if any(hasattr(b, "_diffusers_hook") for b in blocks):
             # Group offloading, for one, prefetches each block's weights in the order its first
             # call ran the blocks.
-            return "a Diffusers hook, such as group offloading's, wraps the text blocks"
+            return "a Diffusers hook, such as group offloading's, wraps them"
         return None
 
     def _joint_exact_tokens(self, txt_seq_len: int, padded_len: int, device: torch.device) -> torch.Tensor:
@@ -597,6 +603,29 @@ class xFuserFlux3Transformer2DWrapper(Flux3Transformer2DModel):
             hidden_states = block(hidden_states, temb_mod, rotary_emb)
         return hidden_states if local or not gather else gather_and_unpad(hidden_states, pad, dim=1)
 
+    def _reuse_mode_blocks(
+        self,
+        cache: PerCallCache,
+        source: Tuple[torch.Tensor, ...],
+        name: str,
+        blocks: torch.nn.ModuleList,
+        *args,
+        gather: bool = True,
+        **kwargs,
+    ) -> torch.Tensor:
+        """``_run_mode_blocks``, or its output for the same ``source``: the tensors a forward got that this
+        mode's inputs derive from. The SP ranks get the same forwards, so all of them skip the blocks'
+        collectives, or none does."""
+        run = functools.partial(self._run_mode_blocks, name, blocks, *args, gather=gather, **kwargs)
+        varies = self._mode_output_varies(blocks)
+        if varies is not None:
+            log_once(logger, (name, varies), f"FLUX.3 runs its {name} blocks on every forward: {varies}.")
+            return run()
+        log_once(logger, (name, "reused"), f"FLUX.3 reuses its {name} blocks' output where their inputs repeat.")
+        # Named by what the output holds: the whole stream or this rank's shard. A copy: CUDA graphs reuse
+        # the blocks' output memory on later replays.
+        return cache(f"{name}.output.{gather}", source, lambda _: run().clone())
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -619,7 +648,7 @@ class xFuserFlux3Transformer2DWrapper(Flux3Transformer2DModel):
 
         batch_size, image_seq_len = hidden_states.shape[:2]
         dtype = hidden_states.dtype
-        prompt_embeds = encoder_hidden_states
+        latents, prompt_embeds, references = hidden_states, encoder_hidden_states, image_cond_hidden_states
         # One forward is one entry of the per-step schedules (--solattn_beta_schedule).
         get_runtime_state().increment_step_counter()
 
@@ -653,42 +682,17 @@ class xFuserFlux3Transformer2DWrapper(Flux3Transformer2DModel):
         replicate_text = (
             get_sequence_parallel_world_size() > 1 and encoder_hidden_states.shape[1] <= self.replicate_text_max_tokens
         )
-        text_varies = self._text_stream_varies(target_timestep) if replicate_text else None
-        if replicate_text and text_varies is None:
-            # Replicated, the text blocks run no collective, so skipping them desynchronises no rank.
-            log_once(
-                logger,
-                "txt_stream_first_step",
-                "FLUX.3 runs its text blocks on a call's first step; its later steps reuse their output.",
-            )
-            encoder_hidden_states = self._step_constants(
-                "txt_stream",
-                (prompt_embeds, txt_ids),
-                # A copy: CUDA graphs reuse the blocks' output memory on later replays.
-                lambda _: self._run_mode_blocks(
-                    "txt",
-                    self.txt_mode_blocks,
-                    self._txt_processor,
-                    encoder_hidden_states,
-                    txt_early_mod,
-                    txt_rotary_emb,
-                    local=True,
-                ).clone(),
-            )
-        else:
-            if text_varies is not None:
-                log_once(
-                    logger, ("txt_stream", text_varies), f"FLUX.3 runs its text blocks on every step: {text_varies}."
-                )
-            encoder_hidden_states = self._run_mode_blocks(
-                "txt",
-                self.txt_mode_blocks,
-                self._txt_processor,
-                encoder_hidden_states,
-                txt_early_mod,
-                txt_rotary_emb,
-                local=replicate_text,
-            )
+        encoder_hidden_states = self._reuse_mode_blocks(
+            self._step_constants,
+            (prompt_embeds, txt_ids),
+            "txt",
+            self.txt_mode_blocks,
+            self._txt_processor,
+            encoder_hidden_states,
+            txt_early_mod,
+            txt_rotary_emb,
+            local=replicate_text,
+        )
         # With the text whole on every rank, a rank's chunk of the joint sequence is text it holds,
         # the last image rows of the previous rank's shard and the first of its own: it needs
         # those rows, not the whole image (halo_chunks).
@@ -713,7 +717,13 @@ class xFuserFlux3Transformer2DWrapper(Flux3Transformer2DModel):
                 )
         elif replicate_text:
             log_once(logger, "joint_halo_references", "FLUX.3 gathers the image and references for its joint blocks.")
-        hidden_states = self._run_mode_blocks(
+        run_image_blocks = self._run_mode_blocks
+        if get_classifier_free_guidance_world_size() == 1:
+            # The guider calls the transformer once per branch, with the step's latents and timestep.
+            run_image_blocks = functools.partial(
+                self._reuse_mode_blocks, self._latest_outputs, (latents, timestep, img_ids)
+            )
+        hidden_states = run_image_blocks(
             "image",
             self.mode_blocks["image"],
             self._image_processor,
@@ -727,7 +737,9 @@ class xFuserFlux3Transformer2DWrapper(Flux3Transformer2DModel):
             (hidden_states, image_single_mod, image_rotary_emb),
         ]
         if image_cond_hidden_states is not None:
-            image_cond_hidden_states = self._run_mode_blocks(
+            image_cond_hidden_states = self._reuse_mode_blocks(
+                self._latest_outputs,
+                (references, image_cond_ids),
                 "image_cond",
                 self.mode_blocks["image_cond"],
                 self._image_cond_processor,
