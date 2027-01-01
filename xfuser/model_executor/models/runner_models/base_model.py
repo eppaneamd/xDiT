@@ -1527,7 +1527,7 @@ class xFuserModel(abc.ABC):
           component falls back to a whole-component wrapper.
         * Other components are replaced by a whole-component compiled wrapper.
 
-        PipeFusion raises Dynamo's recompile limit and leaves it raised: the
+        PipeFusion and SPD raise Dynamo's recompile limit and leave it raised: the
         step-cache adapters, applied after this method, trace their own graphs
         when ``run`` or ``profile`` executes. The final warmup runs
         ``_get_compile_warmup_steps`` steps, or the caller's count when that
@@ -1546,6 +1546,12 @@ class xFuserModel(abc.ABC):
         )
         cache_targets = set(self.settings.transformer_attr_names if self.config.cache_method else ())
         spd_stages = self._spd_settings(self.config) is not None
+        if spd_stages:
+            # On one grid a block may compile for dense and windowed steps, two input layouts (the first block's is a
+            # view) and the prompt lengths of both CFG branches. Past the limit torch runs new variants eagerly.
+            torch._dynamo.config.recompile_limit = max(
+                torch._dynamo.config.recompile_limit, 8 * len(self.config.spd_scales)
+            )
         requested_shards = getattr(self.config, "fully_shard_components", None)
         compile_args = copy.deepcopy(input_args)
         warmup_steps = self._compile_warmup_steps(input_args)
