@@ -199,8 +199,13 @@ def test_cuda_graphs_named_in_the_options_still_copy_a_whole_components_outputs(
     assert conditional.tolist() == [1.0, 1.0]
 
 
-@pytest.mark.parametrize(("scales", "staged"), [((0.75, 1.0), True), ((1.0,), False)])
-def test_only_the_transformer_of_a_staged_spd_run_compiles_without_cuda_graphs(monkeypatch, scales, staged):
+@pytest.mark.parametrize(
+    ("scales", "staged", "limit", "raised"),
+    [((0.75, 1.0), True, 8, 16), ((0.75, 1.0), True, 64, 64), ((1.0,), False, 8, 8)],
+)
+def test_only_the_transformer_of_a_staged_spd_run_compiles_without_cuda_graphs(
+    monkeypatch, scales, staged, limit, raised
+):
     model, _ = _model("reduce-overhead", fully_shard_degree=1)
     model.config = SimpleNamespace(
         **vars(model.config),
@@ -219,7 +224,9 @@ def test_only_the_transformer_of_a_staged_spd_run_compiles_without_cuda_graphs(m
     monkeypatch.setattr(model, "_compile_whole", lambda module, kwargs: compiled.setdefault(module, kwargs) and module)
     transformer, text_encoder = model.pipe.transformer, model.pipe.text_encoder
 
-    model._compile_model({"num_inference_steps": 4})
+    with torch._dynamo.config.patch(recompile_limit=limit):
+        model._compile_model({"num_inference_steps": 4})
+        assert torch._dynamo.config.recompile_limit == raised
 
     assert compiled[transformer]["mode"] == ("default" if staged else "reduce-overhead")
     assert compiled[text_encoder]["mode"] == "reduce-overhead"

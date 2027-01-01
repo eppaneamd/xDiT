@@ -264,7 +264,7 @@ def pipefusion_recompile_limit(pp_degree: int, num_patches: Optional[int], local
     its own ``torch.compile`` wrapper, but blocks of one class execute the same code, so their
     specializations all count against one limit.
 
-    Outside PipeFusion each block sees one input shape, and the default limit is enough. A
+    Outside PipeFusion and SPD each block sees few input shapes, and the default limit is enough. A
     PipeFusion stage calls each local block with the full latent during the synchronous warmup
     steps, then once per patch. Patch heights can differ, and the KV cache reads the patch mode
     and patch index from runtime state, so Dynamo specializes every patch separately. One rank
